@@ -364,6 +364,62 @@ fn extract_keeps_an_uppercase_sidecar_with_its_media() {
 }
 
 #[test]
+fn mixed_read_status_tables_work_with_capture_and_xmp_writers() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::create_dir(dir.join("site")).unwrap();
+    let good = dir.join("site/good.jpg.xmp");
+    let failed = dir.join("site/failed.jpg.xmp");
+    empty_xmp(&good);
+    empty_xmp(&failed);
+    let original = fs::read(&failed).unwrap();
+    let mut csv =
+        String::from("path,individual,datetime,species,rating,xmp_update_datetime,read_status\n");
+    for _ in 0..102 {
+        csv.push_str("site/failed.jpg.xmp,001,invalid,Ignored,3,invalid,failed\n");
+    }
+    csv.push_str("site/good.jpg.xmp,F01,2024-10-19 08:00:00,Fox,4,2024-10-19 10:00:00,succeeded\n");
+    fs::write(
+        dir.join("mixed.csv"),
+        csv.replace("site/failed.jpg.xmp", failed.to_str().unwrap())
+            .replace("site/good.jpg.xmp", good.to_str().unwrap()),
+    )
+    .unwrap();
+    for args in [
+        &["xmp", "update", "--datetime", "mixed.csv"][..],
+        &[
+            "capture",
+            "mixed.csv",
+            "--event",
+            "--deployment-level",
+            "1",
+            "-o",
+            "events",
+        ],
+        &["xmp", "write", "mixed.csv", "--fields", "rating"],
+    ] {
+        let out = serval(args, dir);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = serval(&["xmp", "get", "site/good.jpg.xmp"], dir);
+    let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(state["labels"]["datetime"], "2024-10-19 10:00:00");
+    assert_eq!(state["labels"]["rating"], 4);
+    assert_eq!(fs::read(failed).unwrap(), original);
+    let events = fs::read_dir(dir.join("events"))
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|e| e.file_name().to_string_lossy().starts_with("events_"))
+        .unwrap();
+    let table = fs::read_to_string(events.path()).unwrap();
+    assert!(table.contains("Fox") && !table.contains("Ignored"));
+}
+
+#[test]
 fn observe_list_selects_deduplicates_and_reports_failed_paths() {
     let dir = tempfile::tempdir().unwrap();
     let media = dir.path().join("media");
