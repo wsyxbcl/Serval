@@ -728,7 +728,10 @@ fn observe_list_paths(
         .finish()
         .with_context(|| format!("Reading {}", csv_path.display()))?;
     reject_duplicate_csv_columns(&table)?;
-    let values = table.column(PATH_COLUMN)?.str()?;
+    let values = table
+        .column(PATH_COLUMN)
+        .with_context(|| format!("Missing path column in {}", csv_path.display()))?
+        .str()?;
     let mut paths = BTreeSet::new();
     for (row, value) in values.iter().enumerate() {
         let value = value.unwrap_or_default();
@@ -1737,8 +1740,8 @@ pub fn get_temporal_independence(
             ]))
             .with_parse_options(CsvParseOptions::default());
     } else {
-        read_opts =
-            read_opts.with_parse_options(CsvParseOptions::default().with_try_parse_dates(true));
+        // Parse observation times after failed rows have been excluded.
+        read_opts = read_opts.with_infer_schema_length(Some(0));
     }
     let df = match read_opts
         .try_into_reader_with_file_path(Some(csv_path))
@@ -1766,13 +1769,17 @@ pub fn get_temporal_independence(
                         "Datetime column contains empty values, please fill them before proceeding."
                     ));
                 }
-                // Check if the datetime column is parsed correctly, i.e. the type is not str
-                if datetime_col.dtype() == &DataType::String {
-                    return Err(anyhow::anyhow!(
-                        "Datetime column parsing failed: column contains string data instead of datetime values.\n\
-                        Hint: Ensure the datetime format in your file matches the pattern 'yyyy-MM-dd HH:mm:ss'."
-                    ));
-                }
+                anyhow::ensure!(df.height() > 0, "No observations available for capture");
+                df = df
+                    .lazy()
+                    .with_column(col(DATETIME_COLUMN).str().to_datetime(
+                        None,
+                        None,
+                        StrptimeOptions::default(),
+                        lit("raise"),
+                    ))
+                    .collect()
+                    .context("Parsing observation datetime (expected yyyy-MM-dd HH:mm:ss)")?;
             }
             df
         }
@@ -2589,6 +2596,7 @@ fn report_updates(counts: &UpdateCounts) {
 /// same check-first and rerun behavior as `update_tags`.
 pub fn update_datetime(csv_path: PathBuf) -> anyhow::Result<()> {
     let df = CsvReadOptions::default()
+        .with_infer_schema_length(Some(0))
         .with_ignore_errors(false)
         .try_into_reader_with_file_path(Some(csv_path))?
         .finish()?;
