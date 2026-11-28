@@ -13,14 +13,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
-use std::str::FromStr;
 use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use walkdir::{DirEntry, WalkDir};
-use xmp_toolkit::{OpenFileOptions, XmpFile, XmpMeta};
+use xmp_toolkit::{OpenFileOptions, XmpFile};
 
 pub fn csv_projection_columns(names: &[&str]) -> Option<Arc<[PlSmallStr]>> {
     Some(Arc::from(
@@ -1070,8 +1069,7 @@ pub fn sync_xmp_to_media(xmp_path: &Path) -> anyhow::Result<BatchOutcome> {
         )));
     }
 
-    let xmp_content = fs::read_to_string(xmp_path)?;
-    let xmp_meta = XmpMeta::from_str(&xmp_content)?;
+    let xmp_meta = crate::tags::read_xmp(xmp_path)?;
 
     let mut xmp_file = XmpFile::new()?;
     let open_options = OpenFileOptions::default().for_update();

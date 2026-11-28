@@ -527,7 +527,7 @@ type Metadata = (
     String, // rating
 );
 
-fn read_xmp(file_path: &Path) -> anyhow::Result<XmpMeta> {
+pub(crate) fn read_xmp(file_path: &Path) -> anyhow::Result<XmpMeta> {
     let bytes = fs::read(file_path)?;
     let content = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         anyhow::ensure!(bytes.len() % 2 == 0, "Truncated UTF-16 sidecar");
