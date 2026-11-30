@@ -724,12 +724,15 @@ fn observe_list_paths(
     let table = CsvReadOptions::default()
         .with_infer_schema_length(Some(0))
         .try_into_reader_with_file_path(Some(csv_path.to_owned()))
+        .map_err(anyhow::Error::from)
         .with_context(|| format!("Opening {}", csv_path.display()))?
         .finish()
+        .map_err(anyhow::Error::from)
         .with_context(|| format!("Reading {}", csv_path.display()))?;
     reject_duplicate_csv_columns(&table)?;
     let values = table
         .column(PATH_COLUMN)
+        .map_err(anyhow::Error::from)
         .with_context(|| format!("Missing path column in {}", csv_path.display()))?
         .str()?;
     let mut paths = BTreeSet::new();
@@ -1779,6 +1782,7 @@ pub fn get_temporal_independence(
                         lit("raise"),
                     ))
                     .collect()
+                    .map_err(anyhow::Error::from)
                     .context("Parsing observation datetime (expected yyyy-MM-dd HH:mm:ss)")?;
             }
             df
