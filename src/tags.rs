@@ -17,7 +17,6 @@ use crate::utils::{
 };
 use anyhow::Context;
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, Timelike};
-use indicatif::ProgressBar;
 use itertools::izip;
 use polars::{lazy::dsl::StrptimeOptions, prelude::*};
 use rayon::prelude::*;
@@ -694,27 +693,6 @@ fn metadata_fields(
     ))
 }
 
-pub fn get_classifications(
-    file_dir: PathBuf,
-    output_dir: PathBuf,
-    resource_type: ResourceType,
-    debug_mode: bool,
-    volunteer_mode: bool, //TODO: make a mode argument
-    deployment_level: Option<i32>,
-    id_species: Option<Vec<String>>,
-) -> anyhow::Result<()> {
-    get_classifications_with_list(
-        file_dir,
-        output_dir,
-        resource_type,
-        debug_mode,
-        volunteer_mode,
-        deployment_level,
-        id_species,
-        None,
-    )
-}
-
 fn observe_list_paths(
     csv_path: &Path,
     root: &Path,
@@ -757,12 +735,11 @@ fn observe_list_paths(
     Ok(paths.into_iter().collect())
 }
 
-pub fn get_classifications_with_list(
+pub fn get_classifications(
     file_dir: PathBuf,
     output_dir: PathBuf,
     resource_type: ResourceType,
     debug_mode: bool,
-    volunteer_mode: bool, //TODO: make a mode argument
     deployment_level: Option<i32>,
     id_species: Option<Vec<String>>,
     list: Option<(&Path, ResourceType)>,
@@ -789,23 +766,16 @@ pub fn get_classifications_with_list(
     } else {
         None
     };
-    // Determine output filename based on parameters
-    let output_suffix = if volunteer_mode {
-        String::new()
-    } else {
-        let file_name = file_dir
-            .file_name()
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_else(|| std::borrow::Cow::Borrowed("unk")); // For root dir
-
-        let suffix = format!(
-            "_{}_{}_{}.csv",
-            file_name,
-            resource_type.to_string().to_lowercase(),
-            Local::now().format("%Y%m%d%H%M%S"),
-        );
-        suffix
-    };
+    let file_name = file_dir.file_name().map_or_else(
+        || std::borrow::Cow::Borrowed("unk"),
+        |name| name.to_string_lossy(),
+    );
+    let output_suffix = format!(
+        "_{}_{}_{}.csv",
+        file_name,
+        resource_type.to_string().to_lowercase(),
+        Local::now().format("%Y%m%d%H%M%S"),
+    );
 
     let warnings = WarningCollector::default();
     let mut image_paths = Vec::new();
@@ -957,43 +927,6 @@ pub fn get_classifications_with_list(
             s_rating,
         ],
     )?;
-    if volunteer_mode {
-        let df_raw = exclude_failed_reads(df_raw)?;
-        let mut df_empty_species = df_raw
-            .clone()
-            .lazy()
-            .filter(col("species_tags").eq(lit("")))
-            .collect()?;
-        let num_xmp = df_raw.height();
-        let num_tagged_sp = num_xmp - df_empty_species.height();
-        let progress = if num_xmp > 0 {
-            (num_tagged_sp as f64 / num_xmp as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        println!("Species Labeling Progress: {progress:.2}%");
-
-        let pb = ProgressBar::new(num_xmp as u64);
-        pb.set_prefix("Species Labeling Progress:");
-        pb.set_position(num_tagged_sp as u64);
-
-        println!("Untagged xmp: {}", df_empty_species.height());
-
-        let mut rl = rustyline::DefaultEditor::new()?;
-        let input = rl.readline("Save CSV of files with missing tags for review? (y/n): ")?;
-
-        if input.trim().eq_ignore_ascii_case("y") {
-            let mut file = std::fs::File::create("serval_check_empty.csv")?;
-            CsvWriter::new(&mut file)
-                .include_bom(true)
-                .finish(&mut df_empty_species)?;
-        } else {
-            println!("Skipping save.");
-        }
-
-        return Ok(());
-    }
     let datetime_options = StrptimeOptions {
         // TODO: Serval does not include timezone info now
         format: Some("%Y-%m-%dT%H:%M:%S".into()),

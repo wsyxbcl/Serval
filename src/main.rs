@@ -154,28 +154,15 @@ fn run(command: Commands) -> anyhow::Result<()> {
                     .to_path_buf(),
             };
             let species = (!id_species.is_empty()).then_some(id_species);
-            if let Some(csv) = files_from {
-                tags::get_classifications_with_list(
-                    media_dir,
-                    output,
-                    resource_type,
-                    debug,
-                    false,
-                    deployment_level,
-                    species,
-                    Some((&csv, media_filter)),
-                )?;
-            } else {
-                get_classifications(
-                    media_dir,
-                    output,
-                    resource_type,
-                    debug,
-                    false,
-                    deployment_level,
-                    species,
-                )?;
-            }
+            get_classifications(
+                media_dir,
+                output,
+                resource_type,
+                debug,
+                deployment_level,
+                species,
+                files_from.as_deref().map(|csv| (csv, media_filter)),
+            )?;
         }
         Commands::Rename {
             project_dir,
