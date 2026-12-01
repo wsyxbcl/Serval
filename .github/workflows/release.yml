@@ -13,8 +13,6 @@ on:
 env:
   CARGO_TERM_COLOR: always
   MAIN_BINARY_NAME: serval
-  CHECK_BINARY_NAME: serval-check
-  XMP_EXTRACT_BINARY_NAME: serval-xmp-extract
   RELEASE_PROFILE_NAME: release-lto
 
 jobs:
@@ -66,8 +64,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.target }}-cargo-${{ env.RELEASE_PROFILE_NAME }}-
 
-      - name: Build all binaries in release mode
-        run: cargo build --profile ${{ env.RELEASE_PROFILE_NAME }} --bins --target ${{ matrix.target }}
+      - name: Build Serval in release mode
+        run: cargo build --profile ${{ env.RELEASE_PROFILE_NAME }} --bin serval --target ${{ matrix.target }}
 
       - name: Prepare artifacts for ${{ matrix.os }} (${{ matrix.artifact_suffix }})
         shell: bash 
@@ -82,8 +80,6 @@ jobs:
           echo "Binary extension: ${{ matrix.binary_ext }}"
           
           cp "${SOURCE_RELEASE_DIR}/${{ env.MAIN_BINARY_NAME }}${{ matrix.binary_ext }}" "${STAGING_DIR}/"
-          cp "${SOURCE_RELEASE_DIR}/${{ env.CHECK_BINARY_NAME }}${{ matrix.binary_ext }}" "${STAGING_DIR}/"
-          cp "${SOURCE_RELEASE_DIR}/${{ env.XMP_EXTRACT_BINARY_NAME }}${{ matrix.binary_ext }}" "${STAGING_DIR}/"
           
           ls -R "${STAGING_DIR}"
 
