@@ -34,7 +34,7 @@ use std::{
 };
 use xmp_toolkit::{
     FromStrOptions, OpenFileOptions, ToStringOptions, XmpDate, XmpDateTime, XmpFile, XmpMeta,
-    XmpTime, XmpValue, xmp_gps, xmp_ns,
+    XmpTime, XmpValue, xmp_ns,
 };
 
 // Namesapce for "taglists"
@@ -165,35 +165,9 @@ fn strip_xmp_datetime_timezone(
     Ok(())
 }
 
-fn parse_xmp_gps_coordinate(raw: &str, property: &str) -> Option<f64> {
-    match property {
-        "GPSLatitude" => xmp_gps::exif_latitude_to_decimal(raw).or_else(|| raw.parse().ok()),
-        "GPSLongitude" => xmp_gps::exif_longitude_to_decimal(raw).or_else(|| raw.parse().ok()),
-        _ => None,
-    }
-}
-
-fn format_coordinate(coordinate: f64) -> String {
-    format!("{coordinate:.6}")
-}
-
-fn extract_xmp_gps_coordinates(xmp: &XmpMeta) -> (Option<String>, Option<String>) {
-    let latitude_raw = xmp
-        .property(xmp_ns::EXIF, "GPSLatitude")
-        .map(|value| value.value);
-    let longitude_raw = xmp
-        .property(xmp_ns::EXIF, "GPSLongitude")
-        .map(|value| value.value);
-    let latitude = latitude_raw
-        .as_deref()
-        .and_then(|raw| parse_xmp_gps_coordinate(raw, "GPSLatitude"))
-        .map(format_coordinate);
-    let longitude = longitude_raw
-        .as_deref()
-        .and_then(|raw| parse_xmp_gps_coordinate(raw, "GPSLongitude"))
-        .map(format_coordinate);
-    (latitude, longitude)
-}
+mod comment_gps;
+mod coordinates;
+use coordinates::{Coordinates, coordinates};
 
 /// The path level of the deployment: `level` when given (`--deployment-level`), otherwise asked on a terminal
 /// with the detected level as default, otherwise the detected level.
@@ -334,9 +308,9 @@ fn init_one(media: &Path) -> anyhow::Result<InitRow> {
         if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
             row.datetime = csv_datetime(&value.value)?;
         }
-        let (latitude, longitude) = extract_xmp_gps_coordinates(&xmp);
-        row.latitude = latitude.unwrap_or_default();
-        row.longitude = longitude.unwrap_or_default();
+        (row.latitude, row.longitude) = coordinates(read_media_xmp(media)?.as_ref(), Some(media))
+            .map(Coordinates::csv)
+            .unwrap_or_default();
         row.xmp_status = "existing";
         return Ok(row);
     }
@@ -366,29 +340,24 @@ fn sidecar_from_media(
     row: &mut InitRow,
     media_modified_time: Option<&str>,
 ) -> anyhow::Result<XmpMeta> {
-    let mut media_xmp = XmpFile::new()?;
-    media_xmp
-        .open_file(media, OpenFileOptions::default())
-        .map_err(|err| anyhow::anyhow!("Failed to open file: {err}"))?;
-    let xmp_result = (|| -> anyhow::Result<XmpMeta> {
-        let mut xmp = media_xmp.xmp().unwrap_or_default();
-        if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
-            row.embedded_datetime_original_raw = csv_datetime(&value.value)?;
-            row.datetime = row.embedded_datetime_original_raw.clone();
-        }
-        if let Some(value) = xmp.property_date(xmp_ns::XMP, "CreateDate") {
-            row.embedded_create_date_raw = csv_datetime(&value.value)?;
-        }
-        let (latitude, longitude) = extract_xmp_gps_coordinates(&xmp);
-        row.latitude = latitude.unwrap_or_default();
-        row.longitude = longitude.unwrap_or_default();
-        // Workaround for Exiv2 not recognizing this EXIF field in sidecars.
-        xmp.delete_property(xmp_ns::EXIF, "DeviceSettingDescription")
-            .map_err(anyhow::Error::from)?;
-        Ok(xmp)
-    })();
-    let mut xmp = finalize_xmp_file(&mut media_xmp, xmp_result)?;
-
+    let mut xmp = read_media_xmp(media)?.unwrap_or_default();
+    if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
+        row.embedded_datetime_original_raw = csv_datetime(&value.value)?;
+        row.datetime = row.embedded_datetime_original_raw.clone();
+    }
+    if let Some(value) = xmp.property_date(xmp_ns::XMP, "CreateDate") {
+        row.embedded_create_date_raw = csv_datetime(&value.value)?;
+    }
+    if let Some(gps) = coordinates(Some(&xmp), Some(media)) {
+        gps.write(&mut xmp)?;
+        (row.latitude, row.longitude) = gps.csv();
+    } else {
+        xmp.delete_property(xmp_ns::EXIF, "GPSLatitude")?;
+        xmp.delete_property(xmp_ns::EXIF, "GPSLongitude")?;
+    }
+    // Workaround for Exiv2 not recognizing this EXIF field in sidecars.
+    xmp.delete_property(xmp_ns::EXIF, "DeviceSettingDescription")
+        .map_err(anyhow::Error::from)?;
     let has_datetime_original = xmp.property(xmp_ns::EXIF, "DateTimeOriginal").is_some();
     let has_metadata_date = xmp.property(xmp_ns::XMP, "MetadataDate").is_some();
     if !has_datetime_original && !has_metadata_date {
@@ -567,24 +536,32 @@ pub(crate) fn read_xmp(file_path: &Path) -> anyhow::Result<XmpMeta> {
     )?)
 }
 
-fn retrieve_metadata(file_path: &Path, debug_mode: bool) -> anyhow::Result<Metadata> {
+fn retrieve_metadata(file_path: &Path, debug_mode: bool, gps: bool) -> anyhow::Result<Metadata> {
     if ResourceType::Xmp.is_resource(file_path) {
-        return metadata_fields(file_path, debug_mode, Some(read_xmp(file_path)?));
+        return metadata_fields(file_path, debug_mode, gps, None, Some(read_xmp(file_path)?));
     }
-    // Retrieve metadata from given file
-    // species, individual, bodypart, sex, count in digikam taglist / adobe hierarchicalsubject (species only), subject (for debugging),
-    // datetime, datetime_digitized, rating and file modified time
+    metadata_fields(
+        file_path,
+        debug_mode,
+        gps,
+        Some(file_path),
+        read_media_xmp(file_path)?,
+    )
+}
 
-    let mut f = XmpFile::new()?;
-    f.open_file(file_path, OpenFileOptions::default())?;
-
-    let result = metadata_fields(file_path, debug_mode, f.xmp());
-    finalize_xmp_file(&mut f, result)
+fn read_media_xmp(media: &Path) -> anyhow::Result<Option<XmpMeta>> {
+    let mut file = XmpFile::new()?;
+    file.open_file(media, OpenFileOptions::default())
+        .with_context(|| format!("Failed to open {}", media.display()))?;
+    let xmp = file.xmp();
+    finalize_xmp_file(&mut file, Ok(xmp))
 }
 
 fn metadata_fields(
     file_path: &Path,
     debug_mode: bool,
+    gps: bool,
+    media: Option<&Path>,
     xmp: Option<XmpMeta>,
 ) -> anyhow::Result<Metadata> {
     let mut species: Vec<String> = Vec::new();
@@ -594,8 +571,13 @@ fn metadata_fields(
     let mut bodyparts: Vec<String> = Vec::new();
     let mut subjects: Vec<String> = Vec::new(); // for old digikam vesrion?
     let mut datetime = String::new();
-    let mut latitude = String::new();
-    let mut longitude = String::new();
+    let (latitude, longitude) = if gps {
+        coordinates(xmp.as_ref(), media)
+            .map(Coordinates::csv)
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     // let mut datetime_digitized = String::new();
     let mut time_modified = String::new();
     let mut rating = String::new();
@@ -632,9 +614,6 @@ fn metadata_fields(
         if let Some(value) = xmp.property(xmp_ns::XMP, "Rating") {
             rating = value.value.to_string();
         }
-        let (gps_latitude, gps_longitude) = extract_xmp_gps_coordinates(&xmp);
-        latitude = gps_latitude.unwrap_or_default();
-        longitude = gps_longitude.unwrap_or_default();
         if debug_mode {
             for property in xmp.property_array(xmp_ns::DC, "subject") {
                 subjects.push(property.value.to_string());
@@ -735,15 +714,27 @@ fn observe_list_paths(
     Ok(paths.into_iter().collect())
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct ObserveOptions {
+    pub debug: bool,
+    pub gps: bool,
+    pub deployment_level: Option<i32>,
+    pub id_species: Option<Vec<String>>,
+}
+
 pub fn get_classifications(
     file_dir: PathBuf,
     output_dir: PathBuf,
     resource_type: ResourceType,
-    debug_mode: bool,
-    deployment_level: Option<i32>,
-    id_species: Option<Vec<String>>,
+    options: ObserveOptions,
     list: Option<(&Path, ResourceType)>,
 ) -> anyhow::Result<()> {
+    let ObserveOptions {
+        debug: debug_mode,
+        gps,
+        deployment_level,
+        id_species,
+    } = options;
     let file_paths = match list {
         Some((csv, filter)) => observe_list_paths(csv, &file_dir, resource_type, filter)?,
         None => path_enumerate(file_dir.clone(), resource_type, None),
@@ -803,7 +794,7 @@ pub fn get_classifications(
     let result: Vec<_> = (0..num_images)
         .into_par_iter()
         .map(|i| {
-            match retrieve_metadata(&file_paths[i], debug_mode) {
+            match retrieve_metadata(&file_paths[i], debug_mode, gps) {
                 Ok((
                     species,
                     individuals,
@@ -875,8 +866,10 @@ pub fn get_classifications(
         bodypart_tags.push(tag.4);
         subjects.push(tag.5);
         datetimes.push(tag.6);
-        latitudes.push(tag.7);
-        longitudes.push(tag.8);
+        if gps {
+            latitudes.push(tag.7);
+            longitudes.push(tag.8);
+        }
         // datetime_digitizeds.push(tag.7);
         time_modifieds.push(tag.9);
         ratings.push(tag.10);
@@ -891,8 +884,6 @@ pub fn get_classifications(
     let s_bodyparts = Column::new("bodypart_tags".into(), bodypart_tags);
     let s_subjects = Column::new(SUBJECTS_COLUMN.into(), subjects);
     let s_datetime = Column::new(DATETIME_COLUMN.into(), datetimes);
-    let s_latitude = Column::new(LATITUDE_COLUMN.into(), latitudes);
-    let s_longitude = Column::new(LONGITUDE_COLUMN.into(), longitudes);
     // let s_datetime_digitized = Column::new("datetime_digitized".into(), datetime_digitizeds);
     let s_time_modified = Column::new(TIME_MODIFIED_COLUMN.into(), time_modifieds);
     let s_rating = Column::new(RATING_COLUMN.into(), ratings);
@@ -920,57 +911,57 @@ pub fn get_classifications(
             s_bodyparts,
             s_subjects,
             s_datetime,
-            s_latitude,
-            s_longitude,
             // s_datetime_digitized,
             s_time_modified,
             s_rating,
         ],
     )?;
+    if gps {
+        df_raw.with_column(Column::new(LATITUDE_COLUMN.into(), latitudes))?;
+        df_raw.with_column(Column::new(LONGITUDE_COLUMN.into(), longitudes))?;
+    }
     let datetime_options = StrptimeOptions {
         // TODO: Serval does not include timezone info now
         format: Some("%Y-%m-%dT%H:%M:%S".into()),
         strict: false,
         ..Default::default()
     };
-    let df_split = df_raw
-        .clone()
-        .lazy()
-        .select([
-            col(PATH_COLUMN),
-            col(FILENAME_COLUMN),
-            col(READ_STATUS_COLUMN),
-            col(READ_ERROR_COLUMN),
-            col(MEDIA_TYPE_COLUMN),
-            col(DATETIME_COLUMN).str().strptime(
-                DataType::Datetime(TimeUnit::Milliseconds, None),
-                datetime_options.clone(),
+    let mut fields = vec![
+        col(PATH_COLUMN),
+        col(FILENAME_COLUMN),
+        col(READ_STATUS_COLUMN),
+        col(READ_ERROR_COLUMN),
+        col(MEDIA_TYPE_COLUMN),
+        col(DATETIME_COLUMN).str().strptime(
+            DataType::Datetime(TimeUnit::Milliseconds, None),
+            datetime_options.clone(),
+            lit("raise"),
+        ),
+        // col("datetime_digitized").str().strptime(
+        //     DataType::Datetime(TimeUnit::Milliseconds, None),
+        //     datetime_options.clone(),
+        //     lit("raise"),
+        // ),
+        col(TIME_MODIFIED_COLUMN)
+            .str()
+            .to_datetime(
+                Some(TimeUnit::Milliseconds),
+                None,
+                datetime_options,
                 lit("raise"),
-            ),
-            col(LATITUDE_COLUMN),
-            col(LONGITUDE_COLUMN),
-            // col("datetime_digitized").str().strptime(
-            //     DataType::Datetime(TimeUnit::Milliseconds, None),
-            //     datetime_options.clone(),
-            //     lit("raise"),
-            // ),
-            col(TIME_MODIFIED_COLUMN)
-                .str()
-                .to_datetime(
-                    Some(TimeUnit::Milliseconds),
-                    None,
-                    datetime_options,
-                    lit("raise"),
-                )
-                .dt()
-                .replace_time_zone(None, lit("raise"), NonExistent::Raise),
-            col("count_tags").alias(TagType::Count.col_name()),
-            col("sex_tags").alias(TagType::Sex.col_name()),
-            col("bodypart_tags").alias(TagType::Bodypart.col_name()),
-            col(SUBJECTS_COLUMN),
-            col(RATING_COLUMN),
-        ])
-        .collect()?;
+            )
+            .dt()
+            .replace_time_zone(None, lit("raise"), NonExistent::Raise),
+        col("count_tags").alias(TagType::Count.col_name()),
+        col("sex_tags").alias(TagType::Sex.col_name()),
+        col("bodypart_tags").alias(TagType::Bodypart.col_name()),
+        col(SUBJECTS_COLUMN),
+        col(RATING_COLUMN),
+    ];
+    if gps {
+        fields.extend([col(LATITUDE_COLUMN), col(LONGITUDE_COLUMN)]);
+    }
+    let df_split = df_raw.clone().lazy().select(fields).collect()?;
     let df_pairs = species_individual_pairs(
         df_raw.column(PATH_COLUMN)?.str()?,
         df_raw.column("species_tags")?.str()?,
