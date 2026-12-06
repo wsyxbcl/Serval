@@ -2,20 +2,20 @@ use super::comment_gps;
 use std::path::Path;
 use xmp_toolkit::{XmpMeta, XmpValue, xmp_ns};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Coordinates {
     latitude: f64,
     longitude: f64,
 }
 
 impl Coordinates {
-    fn from_pair((latitude, longitude): (f64, f64)) -> Option<Self> {
+    pub(super) fn from_pair((latitude, longitude): (f64, f64)) -> Option<Self> {
         (latitude.abs() <= 90.0
             && longitude.abs() <= 180.0
             && (latitude != 0.0 || longitude != 0.0))
             .then_some(Self {
-                latitude,
-                longitude,
+                latitude: if latitude == 0.0 { 0.0 } else { latitude },
+                longitude: if longitude == 0.0 { 0.0 } else { longitude },
             })
     }
 
@@ -31,13 +31,17 @@ impl Coordinates {
             ("GPSLatitude", self.latitude, 'N', 'S'),
             ("GPSLongitude", self.longitude, 'E', 'W'),
         ] {
-            let degrees = value.abs().floor();
-            let minutes = (value.abs() - degrees) * 60.0;
+            // Round once before splitting so minutes can carry into the next degree.
+            const SCALE: u64 = 10_000_000_000;
+            let ticks = (value.abs() * 60.0 * SCALE as f64).round() as u64;
+            let degrees = ticks / (60 * SCALE);
+            let minutes = ticks / SCALE % 60;
+            let fraction = ticks % SCALE;
             let direction = if value < 0.0 { neg } else { pos };
             xmp.set_property(
                 xmp_ns::EXIF,
                 name,
-                &XmpValue::new(format!("{degrees},{minutes:.10}{direction}")),
+                &XmpValue::new(format!("{degrees},{minutes}.{fraction:010}{direction}")),
             )?;
         }
         Ok(())
@@ -91,14 +95,26 @@ pub(super) fn coordinates(xmp: Option<&XmpMeta>, media: Option<&Path>) -> Option
                         .find_map(|p| comment_gps::pair(&p.value))
                 })
         })
-        .and_then(Coordinates::from_pair)
     })
-    .or_else(|| Coordinates::from_pair(comment_gps::media(media?)?))
+    .or_else(|| comment_gps::media(media?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rounding_carries_to_the_next_degree_and_negative_zero_is_normalized() {
+        let almost_forty = 40.0_f64.next_down();
+        let coords = Coordinates::from_pair((-almost_forty, -0.0)).unwrap();
+        let mut xmp = XmpMeta::default();
+        coords.write(&mut xmp).unwrap();
+        assert_eq!(
+            xmp.property(xmp_ns::EXIF, "GPSLatitude").unwrap().value,
+            "40,0.0000000000S"
+        );
+        assert_eq!(coordinates(Some(&xmp), None).unwrap().csv(), coords.csv());
+        assert_eq!(coords.csv().1, "0.000000");
+    }
     #[test]
     fn placeholder_falls_back_to_comments_and_valid_standard_pair_wins() {
         let mut xmp = XmpMeta::default();

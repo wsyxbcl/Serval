@@ -615,13 +615,31 @@ fn gps_is_opt_in_and_keeps_media_and_sidecar_sources_separate() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let path = events(&out)
-            .into_iter()
+        for event in events(&out)
+            .iter()
             .filter(|event| event["serval"] == "output")
-            .filter_map(|event| event["path"].as_str().map(std::path::PathBuf::from))
-            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
-            .unwrap();
-        fs::read_to_string(dir.join(path)).unwrap()
+        {
+            let path = Path::new(event["path"].as_str().unwrap());
+            if path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(prefix)
+            {
+                let csv = fs::read_to_string(dir.join(path)).unwrap();
+                if prefix == "tags_" {
+                    let header = csv.lines().next().unwrap();
+                    for name in ["latitude", "longitude"] {
+                        assert_eq!(
+                            header.split(',').any(|col| col == name),
+                            args.contains(&"--gps")
+                        );
+                    }
+                }
+                return csv;
+            }
+        }
+        panic!("missing output {prefix}");
     };
     let observe = |flags: &[&str]| {
         let mut args = vec!["observe", ".", "--progress", "json", "-o", "out"];
@@ -652,4 +670,22 @@ fn gps_is_opt_in_and_keeps_media_and_sidecar_sources_separate() {
     assert!(!observe(&["-x", "--gps"]).contains(expected));
     assert!(init().contains(expected));
     assert_eq!(fs::read_to_string(sidecar).unwrap(), edited);
+}
+
+#[test]
+fn init_omits_placeholder_coordinates_from_new_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Embed a standard XMP packet in a JPEG APP1 segment.
+    let packet = br#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="0,0N" exif:GPSLongitude="0,0E"/></rdf:RDF>"#;
+    let app1 = [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet].concat();
+    let size = ((app1.len() + 2) as u16).to_be_bytes();
+    fs::write(
+        tmp.path().join("zero.jpg"),
+        [b"\xff\xd8\xff\xe1".as_slice(), &size, &app1, b"\xff\xd9"].concat(),
+    )
+    .unwrap();
+    let out = serval(&["xmp", "init", "."], tmp.path());
+    assert!(out.status.success());
+    let sidecar = fs::read_to_string(tmp.path().join("zero.jpg.xmp")).unwrap();
+    assert!(!sidecar.contains("GPSLatitude") && !sidecar.contains("GPSLongitude"));
 }
