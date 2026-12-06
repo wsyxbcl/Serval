@@ -48,7 +48,8 @@ pub(super) fn pair(text: &str) -> Option<(f64, f64)> {
             return None;
         }
     }
-    Some((lat?, lon?))
+    let pair = (lat?, lon?);
+    (pair != (0.0, 0.0)).then_some(pair)
 }
 
 fn jpeg(file: &mut BufReader<File>) -> io::Result<Option<(f64, f64)>> {
@@ -183,6 +184,7 @@ mod tests {
         assert_eq!(pair("TEMP:4,LON:-100.5,lAtitude=0"), Some((0., -100.5)));
         for s in [
             "1, 2",
+            "lat:0 lon:0",
             "lat:91 lon:10",
             "lat:2 lon:4E",
             "lat:4",

@@ -597,3 +597,59 @@ fn observe_on_a_missing_folder_is_an_error() {
         "no empty tables are written"
     );
 }
+
+#[test]
+fn gps_is_opt_in_and_keeps_media_and_sidecar_sources_separate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // A JPEG comment segment with one coordinate on the equator.
+    fs::write(
+        dir.join("a.jpg"),
+        b"\xff\xd8\xff\xfe\x00\x13lat=0; lon=-73.25\xff\xd9",
+    )
+    .unwrap();
+    let table = |args: &[&str], prefix: &str| {
+        let out = serval(args, dir);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let path = events(&out)
+            .into_iter()
+            .filter(|event| event["serval"] == "output")
+            .filter_map(|event| event["path"].as_str().map(std::path::PathBuf::from))
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+            .unwrap();
+        fs::read_to_string(dir.join(path)).unwrap()
+    };
+    let observe = |flags: &[&str]| {
+        let mut args = vec!["observe", ".", "--progress", "json", "-o", "out"];
+        args.extend_from_slice(flags);
+        table(&args, "tags_")
+    };
+    let init = || {
+        table(
+            &["xmp", "init", ".", "--progress", "json", "-o", "out"],
+            "xmp_init_",
+        )
+    };
+    let expected = ",0.000000,-73.250000,";
+    assert!(!observe(&[]).contains(expected));
+    assert!(observe(&["--gps"]).contains(expected));
+    assert!(init().contains(expected));
+    assert!(observe(&["-x", "--gps"]).contains(expected));
+
+    let sidecar = dir.join("a.jpg.xmp");
+    let xml = fs::read_to_string(&sidecar).unwrap();
+    assert!(xml.contains("<exif:GPSLongitude>"));
+    let edited = xml
+        .lines()
+        .filter(|line| !line.contains("exif:GPS"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&sidecar, &edited).unwrap();
+    assert!(!observe(&["-x", "--gps"]).contains(expected));
+    assert!(init().contains(expected));
+    assert_eq!(fs::read_to_string(sidecar).unwrap(), edited);
+}

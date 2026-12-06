@@ -34,7 +34,7 @@ use std::{
 };
 use xmp_toolkit::{
     FromStrOptions, OpenFileOptions, ToStringOptions, XmpDate, XmpDateTime, XmpFile, XmpMeta,
-    XmpTime, XmpValue, xmp_gps, xmp_ns,
+    XmpTime, XmpValue, xmp_ns,
 };
 
 // Namesapce for "taglists"
@@ -166,36 +166,8 @@ fn strip_xmp_datetime_timezone(
 }
 
 mod comment_gps;
-
-fn parse_xmp_gps_coordinate(raw: &str, property: &str) -> Option<f64> {
-    match property {
-        "GPSLatitude" => xmp_gps::exif_latitude_to_decimal(raw).or_else(|| raw.parse().ok()),
-        "GPSLongitude" => xmp_gps::exif_longitude_to_decimal(raw).or_else(|| raw.parse().ok()),
-        _ => None,
-    }
-}
-
-fn format_coordinate(coordinate: f64) -> String {
-    format!("{coordinate:.6}")
-}
-
-fn extract_xmp_gps_coordinates(xmp: &XmpMeta) -> (Option<String>, Option<String>) {
-    let latitude_raw = xmp
-        .property(xmp_ns::EXIF, "GPSLatitude")
-        .map(|value| value.value);
-    let longitude_raw = xmp
-        .property(xmp_ns::EXIF, "GPSLongitude")
-        .map(|value| value.value);
-    let latitude = latitude_raw
-        .as_deref()
-        .and_then(|raw| parse_xmp_gps_coordinate(raw, "GPSLatitude"))
-        .map(format_coordinate);
-    let longitude = longitude_raw
-        .as_deref()
-        .and_then(|raw| parse_xmp_gps_coordinate(raw, "GPSLongitude"))
-        .map(format_coordinate);
-    (latitude, longitude)
-}
+mod coordinates;
+use coordinates::{Coordinates, coordinates};
 
 /// The path level of the deployment: `level` when given (`--deployment-level`), otherwise asked on a terminal
 /// with the detected level as default, otherwise the detected level.
@@ -336,9 +308,12 @@ fn init_one(media: &Path) -> anyhow::Result<InitRow> {
         if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
             row.datetime = csv_datetime(&value.value)?;
         }
-        let (latitude, longitude) = extract_xmp_gps_coordinates(&xmp);
-        row.latitude = latitude.unwrap_or_default();
-        row.longitude = longitude.unwrap_or_default();
+        let mut original = XmpFile::new()?;
+        original.open_file(media, OpenFileOptions::default())?;
+        let gps = coordinates(original.xmp().as_ref(), Some(media));
+        (row.latitude, row.longitude) = finalize_xmp_file(&mut original, Ok(gps))?
+            .map(Coordinates::csv)
+            .unwrap_or_default();
         row.xmp_status = "existing";
         return Ok(row);
     }
@@ -381,9 +356,13 @@ fn sidecar_from_media(
         if let Some(value) = xmp.property_date(xmp_ns::XMP, "CreateDate") {
             row.embedded_create_date_raw = csv_datetime(&value.value)?;
         }
-        let (latitude, longitude) = extract_xmp_gps_coordinates(&xmp);
-        row.latitude = latitude.unwrap_or_default();
-        row.longitude = longitude.unwrap_or_default();
+        if let Some(gps) = coordinates(Some(&xmp), Some(media)) {
+            gps.write(&mut xmp)?;
+            (row.latitude, row.longitude) = gps.csv();
+        } else {
+            xmp.delete_property(xmp_ns::EXIF, "GPSLatitude")?;
+            xmp.delete_property(xmp_ns::EXIF, "GPSLongitude")?;
+        }
         // Workaround for Exiv2 not recognizing this EXIF field in sidecars.
         xmp.delete_property(xmp_ns::EXIF, "DeviceSettingDescription")
             .map_err(anyhow::Error::from)?;
@@ -569,9 +548,9 @@ pub(crate) fn read_xmp(file_path: &Path) -> anyhow::Result<XmpMeta> {
     )?)
 }
 
-fn retrieve_metadata(file_path: &Path, debug_mode: bool) -> anyhow::Result<Metadata> {
+fn retrieve_metadata(file_path: &Path, debug_mode: bool, gps: bool) -> anyhow::Result<Metadata> {
     if ResourceType::Xmp.is_resource(file_path) {
-        return metadata_fields(file_path, debug_mode, Some(read_xmp(file_path)?));
+        return metadata_fields(file_path, debug_mode, gps, None, Some(read_xmp(file_path)?));
     }
     // Retrieve metadata from given file
     // species, individual, bodypart, sex, count in digikam taglist / adobe hierarchicalsubject (species only), subject (for debugging),
@@ -580,13 +559,15 @@ fn retrieve_metadata(file_path: &Path, debug_mode: bool) -> anyhow::Result<Metad
     let mut f = XmpFile::new()?;
     f.open_file(file_path, OpenFileOptions::default())?;
 
-    let result = metadata_fields(file_path, debug_mode, f.xmp());
+    let result = metadata_fields(file_path, debug_mode, gps, Some(file_path), f.xmp());
     finalize_xmp_file(&mut f, result)
 }
 
 fn metadata_fields(
     file_path: &Path,
     debug_mode: bool,
+    gps: bool,
+    media: Option<&Path>,
     xmp: Option<XmpMeta>,
 ) -> anyhow::Result<Metadata> {
     let mut species: Vec<String> = Vec::new();
@@ -596,8 +577,13 @@ fn metadata_fields(
     let mut bodyparts: Vec<String> = Vec::new();
     let mut subjects: Vec<String> = Vec::new(); // for old digikam vesrion?
     let mut datetime = String::new();
-    let mut latitude = String::new();
-    let mut longitude = String::new();
+    let (latitude, longitude) = if gps {
+        coordinates(xmp.as_ref(), media)
+            .map(Coordinates::csv)
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     // let mut datetime_digitized = String::new();
     let mut time_modified = String::new();
     let mut rating = String::new();
@@ -633,28 +619,6 @@ fn metadata_fields(
         // }
         if let Some(value) = xmp.property(xmp_ns::XMP, "Rating") {
             rating = value.value.to_string();
-        }
-        let (gps_latitude, gps_longitude) = extract_xmp_gps_coordinates(&xmp);
-        latitude = gps_latitude.unwrap_or_default();
-        longitude = gps_longitude.unwrap_or_default();
-        if latitude.is_empty() && longitude.is_empty() {
-            let note = [
-                (xmp_ns::EXIF, "UserComment"),
-                (xmp_ns::DC, "description"),
-                (xmp_ns::TIFF, "ImageDescription"),
-            ]
-            .into_iter()
-            .find_map(|(ns, name)| {
-                xmp.property(ns, name)
-                    .and_then(|p| comment_gps::pair(&p.value))
-                    .or_else(|| {
-                        xmp.property_array(ns, name)
-                            .find_map(|p| comment_gps::pair(&p.value))
-                    })
-            });
-            if let Some((lat, lon)) = note {
-                (latitude, longitude) = (format_coordinate(lat), format_coordinate(lon));
-            }
         }
         if debug_mode {
             for property in xmp.property_array(xmp_ns::DC, "subject") {
@@ -697,12 +661,6 @@ fn metadata_fields(
                 );
             }
         }
-    }
-    if latitude.is_empty()
-        && longitude.is_empty()
-        && let Some((lat, lon)) = comment_gps::media(file_path)
-    {
-        (latitude, longitude) = (format_coordinate(lat), format_coordinate(lon));
     }
     Ok((
         species,
@@ -762,15 +720,26 @@ fn observe_list_paths(
     Ok(paths.into_iter().collect())
 }
 
+pub struct ObserveOptions {
+    pub debug: bool,
+    pub gps: bool,
+    pub deployment_level: Option<i32>,
+    pub id_species: Option<Vec<String>>,
+}
+
 pub fn get_classifications(
     file_dir: PathBuf,
     output_dir: PathBuf,
     resource_type: ResourceType,
-    debug_mode: bool,
-    deployment_level: Option<i32>,
-    id_species: Option<Vec<String>>,
+    options: ObserveOptions,
     list: Option<(&Path, ResourceType)>,
 ) -> anyhow::Result<()> {
+    let ObserveOptions {
+        debug: debug_mode,
+        gps,
+        deployment_level,
+        id_species,
+    } = options;
     let file_paths = match list {
         Some((csv, filter)) => observe_list_paths(csv, &file_dir, resource_type, filter)?,
         None => path_enumerate(file_dir.clone(), resource_type, None),
@@ -830,7 +799,7 @@ pub fn get_classifications(
     let result: Vec<_> = (0..num_images)
         .into_par_iter()
         .map(|i| {
-            match retrieve_metadata(&file_paths[i], debug_mode) {
+            match retrieve_metadata(&file_paths[i], debug_mode, gps) {
                 Ok((
                     species,
                     individuals,
