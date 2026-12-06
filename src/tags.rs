@@ -165,6 +165,8 @@ fn strip_xmp_datetime_timezone(
     Ok(())
 }
 
+mod comment_gps;
+
 fn parse_xmp_gps_coordinate(raw: &str, property: &str) -> Option<f64> {
     match property {
         "GPSLatitude" => xmp_gps::exif_latitude_to_decimal(raw).or_else(|| raw.parse().ok()),
@@ -635,6 +637,25 @@ fn metadata_fields(
         let (gps_latitude, gps_longitude) = extract_xmp_gps_coordinates(&xmp);
         latitude = gps_latitude.unwrap_or_default();
         longitude = gps_longitude.unwrap_or_default();
+        if latitude.is_empty() && longitude.is_empty() {
+            let note = [
+                (xmp_ns::EXIF, "UserComment"),
+                (xmp_ns::DC, "description"),
+                (xmp_ns::TIFF, "ImageDescription"),
+            ]
+            .into_iter()
+            .find_map(|(ns, name)| {
+                xmp.property(ns, name)
+                    .and_then(|p| comment_gps::pair(&p.value))
+                    .or_else(|| {
+                        xmp.property_array(ns, name)
+                            .find_map(|p| comment_gps::pair(&p.value))
+                    })
+            });
+            if let Some((lat, lon)) = note {
+                (latitude, longitude) = (format_coordinate(lat), format_coordinate(lon));
+            }
+        }
         if debug_mode {
             for property in xmp.property_array(xmp_ns::DC, "subject") {
                 subjects.push(property.value.to_string());
@@ -676,6 +697,12 @@ fn metadata_fields(
                 );
             }
         }
+    }
+    if latitude.is_empty()
+        && longitude.is_empty()
+        && let Some((lat, lon)) = comment_gps::media(file_path)
+    {
+        (latitude, longitude) = (format_coordinate(lat), format_coordinate(lon));
     }
     Ok((
         species,
