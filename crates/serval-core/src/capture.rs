@@ -9,6 +9,7 @@
 pub struct CaptureRow {
     pub deployment_key: u32,
     pub target_key: u32,
+    /// Milliseconds relative to a common origin for all observations.
     pub time_ms: i64,
 }
 
@@ -92,6 +93,7 @@ impl CaptureIndex {
         }
     }
 
+    /// The interval is in milliseconds, matching [`CaptureRow::time_ms`].
     /// A gap equal to the threshold starts a new event in either mode.
     pub fn assign_events(
         &self,
@@ -199,6 +201,35 @@ mod tests {
             lir.event_by_row,
             [Some(4), Some(2), None, Some(3), Some(1), Some(1), Some(1)]
         );
+    }
+
+    #[test]
+    fn sorted_scan_rejects_decreasing_groups_or_times_across_skipped_rows() {
+        for rows in [
+            [Some(("B", 10)), None, Some(("A", 20))],
+            [Some(("A", 20)), None, Some(("A", 10))],
+        ] {
+            assert_eq!(
+                assign_sorted(rows.into_iter(), 30, MeasureFrom::LastRecord),
+                Err(CaptureError::UnsortedInput)
+            );
+        }
+    }
+
+    #[test]
+    fn sorted_scan_handles_exact_and_overflowing_signed_gaps() {
+        // The first gap equals i64::MAX and the second exceeds it by one.
+        let rows = [
+            Some(("A", i64::MIN)),
+            None,
+            Some(("A", -1)),
+            Some(("A", i64::MAX)),
+        ];
+        for method in [MeasureFrom::LastRecord, MeasureFrom::LastIndependent] {
+            let result = assign_sorted(rows.into_iter(), i64::MAX, method).unwrap();
+            assert_eq!(result.first_rows, [0, 2, 3]);
+            assert_eq!(result.event_by_row, [Some(1), None, Some(2), Some(3)]);
+        }
     }
 
     #[test]
