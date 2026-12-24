@@ -8,9 +8,9 @@ mod utils;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tags::{
-    BackupMode, CaptureOptions, CaptureTarget, ExtractOptions, MeasureFrom, WriteField,
-    extract_with_unit, get_classifications, get_labels, get_temporal_independence, init_xmp,
-    set_labels, update_datetime, update_tags, write_taglist, write_tags,
+    BackupMode, CaptureOptions, CaptureTarget, ExtractOptions, MeasureFrom, ObserveOptions,
+    WriteField, extract_with_unit, get_classifications, get_labels, get_temporal_independence,
+    init_xmp, set_labels, update_datetime, update_tags, write_taglist, write_tags,
 };
 use transfer::OnConflict;
 use utils::{
@@ -121,6 +121,8 @@ fn run(command: Commands) -> anyhow::Result<()> {
         }
         Commands::Observe {
             media_dir,
+            files_from,
+            gps,
             output,
             xmp,
             video,
@@ -129,34 +131,41 @@ fn run(command: Commands) -> anyhow::Result<()> {
             deployment_level,
             id_species,
         } => {
-            let resource_type = if xmp {
-                utils::ResourceType::Xmp
-            } else if video {
-                if image {
-                    utils::ResourceType::Media
-                } else {
-                    utils::ResourceType::Video
-                }
-            } else if image {
-                utils::ResourceType::Image
-            } else {
-                utils::ResourceType::Media
+            let media_filter = match (image, video) {
+                (true, false) => ResourceType::Image,
+                (false, true) => ResourceType::Video,
+                _ => ResourceType::Media,
             };
-            let media_dir = absolute_path(media_dir)?;
-            // Without this a missing folder "succeeds" with empty tables.
-            anyhow::ensure!(
-                media_dir.is_dir(),
-                "Media folder does not exist: {}",
-                media_dir.display()
-            );
+            let resource_type = if xmp { ResourceType::Xmp } else { media_filter };
+            let files_from = files_from.map(absolute_path).transpose()?;
+            let media_dir = match media_dir {
+                Some(dir) => {
+                    let dir = absolute_path(dir)?;
+                    anyhow::ensure!(
+                        dir.is_dir(),
+                        "Media folder does not exist: {}",
+                        dir.display()
+                    );
+                    dir
+                }
+                None => files_from
+                    .as_deref()
+                    .and_then(|csv| csv.parent())
+                    .ok_or_else(|| anyhow::anyhow!("Provide a media directory or --files-from"))?
+                    .to_path_buf(),
+            };
+            let species = (!id_species.is_empty()).then_some(id_species);
             get_classifications(
                 media_dir,
                 output,
                 resource_type,
-                debug,
-                false,
-                deployment_level,
-                (!id_species.is_empty()).then_some(id_species),
+                ObserveOptions {
+                    debug,
+                    gps,
+                    deployment_level,
+                    id_species: species,
+                },
+                files_from.as_deref().map(|csv| (csv, media_filter)),
             )?;
         }
         Commands::Rename {
@@ -372,7 +381,13 @@ enum Commands {
     /// Retrieve tags from media metadata
     #[command(arg_required_else_help = true)]
     Observe {
-        media_dir: PathBuf,
+        /// Folder to scan, or base for relative CSV paths (defaults to the CSV folder)
+        #[arg(required_unless_present = "files_from")]
+        media_dir: Option<PathBuf>,
+        /// Read files listed in a UTF-8 CSV with a path column (a tags.csv works).
+        /// Relative paths use the media directory, or the CSV folder when omitted.
+        #[arg(long, value_name = "CSV")]
+        files_from: Option<PathBuf>,
         /// Output directory
         #[arg(
             short,
@@ -381,6 +396,9 @@ enum Commands {
             default_value = "./serval_output/serval_observe"
         )]
         output: PathBuf,
+        /// Read GPS coordinates from the selected source (embedded media, or sidecars with -x)
+        #[arg(long)]
+        gps: bool,
         /// Read from XMP files
         #[arg(short, long)]
         xmp: bool,
@@ -567,9 +585,9 @@ enum XmpCommands {
         #[arg(long, value_enum, value_name = "ACTION")]
         on_existing: Option<OnConflict>,
     },
-    /// Initialize XMP files for media files, and write a table of every media
-    /// file's datetime and GPS (for review in Caracal, and as input for
-    /// `xmp update --datetime`). Existing XMP files are not changed.
+    /// Initialize missing sidecars with GPS from the original media, including supported camera comments.
+    /// Write a datetime and GPS table for Caracal and `xmp update --datetime`.
+    /// Existing sidecars are left intact; table coordinates always describe the media.
     Init {
         source_dir: PathBuf,
         /// Output directory for the table

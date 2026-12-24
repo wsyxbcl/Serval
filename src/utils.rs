@@ -13,14 +13,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
-use std::str::FromStr;
 use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use walkdir::{DirEntry, WalkDir};
-use xmp_toolkit::{OpenFileOptions, XmpFile, XmpMeta};
+use xmp_toolkit::{OpenFileOptions, XmpFile};
 
 pub fn csv_projection_columns(names: &[&str]) -> Option<Arc<[PlSmallStr]>> {
     Some(Arc::from(
@@ -76,7 +75,7 @@ impl ResourceType {
         }
     }
 
-    fn is_resource(self, path: &Path) -> bool {
+    pub(crate) fn is_resource(self, path: &Path) -> bool {
         resource_extension(path).is_some_and(|ext| self.extension().contains(&ext.as_str()))
     }
 }
@@ -1076,8 +1075,7 @@ pub fn sync_xmp_to_media(xmp_path: &Path) -> anyhow::Result<BatchOutcome> {
         )));
     }
 
-    let xmp_content = fs::read_to_string(xmp_path)?;
-    let xmp_meta = XmpMeta::from_str(&xmp_content)?;
+    let xmp_meta = crate::tags::read_xmp(xmp_path)?;
 
     let mut xmp_file = XmpFile::new()?;
     let open_options = OpenFileOptions::default().for_update();
@@ -1123,13 +1121,13 @@ pub fn sync_xmp_directory(source_dir: PathBuf) -> anyhow::Result<()> {
 
 pub fn sync_xmp_from_csv(csv_path: PathBuf) -> anyhow::Result<()> {
     let df = CsvReadOptions::default()
-        .with_columns(csv_projection_columns(&[PATH_COLUMN]))
+        .with_infer_schema_length(Some(0))
         .with_ignore_errors(false)
         .try_into_reader_with_file_path(Some(csv_path))?
         .finish()?;
     reject_duplicate_csv_columns(&df)?;
 
-    let df_unique = df
+    let df_unique = crate::schema::exclude_failed_reads(df)?
         .lazy()
         .filter(col(PATH_COLUMN).is_not_null())
         .select([col(PATH_COLUMN)])

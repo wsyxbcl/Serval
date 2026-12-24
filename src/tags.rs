@@ -1,9 +1,11 @@
 use crate::protocol::{EditLabels, FileEdit, FileState, Labels, Outcome};
 use crate::schema::{
-    DATETIME_COLUMN, DEPLOYMENT_ID_COLUMN, FILENAME_COLUMN, LATITUDE_COLUMN,
+    DATETIME_COLUMN, DEPLOYMENT_ID_COLUMN, EVENT_ID_COLUMN, FILENAME_COLUMN, LATITUDE_COLUMN,
     LEGACY_DATETIME_COLUMN, LONGITUDE_COLUMN, MEDIA_TYPE_COLUMN, PATH_COLUMN, RATING_COLUMN,
+    READ_ERROR_COLUMN, READ_FAILED, READ_STATUS_COLUMN, READ_SUCCEEDED, SPECIES_COLUMN,
     SUBJECTS_COLUMN, TIME_MODIFIED_COLUMN, XMP_UPDATE_COLUMN, XMP_UPDATE_DATETIME_COLUMN,
-    canonicalize_observe_tags_df, infer_media_type, resource_extension, underlying_media_path,
+    canonicalize_observe_tags_df, exclude_failed_reads, infer_media_type, resource_extension,
+    underlying_media_path,
 };
 use crate::transfer::{Mode, OnConflict, Transfer, create_new_sibling, run_transfers};
 use crate::utils::{
@@ -13,8 +15,8 @@ use crate::utils::{
     has_same_field_and_conditions, ignore_timezone, iso_datetime_to_csv_format, log_line,
     parse_advanced_filter, path_enumerate, pb_status, reject_duplicate_csv_columns,
 };
+use anyhow::Context;
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, Timelike};
-use indicatif::ProgressBar;
 use itertools::izip;
 use polars::{lazy::dsl::StrptimeOptions, prelude::*};
 use rayon::prelude::*;
@@ -23,6 +25,7 @@ use rustyline::{
     Highlighter, Hinter, KeyCode, KeyEvent, Modifiers, RepeatCount, Result,
     validate::{ValidationContext, ValidationResult, Validator},
 };
+use serval_core::capture;
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -32,7 +35,7 @@ use std::{
 };
 use xmp_toolkit::{
     FromStrOptions, OpenFileOptions, ToStringOptions, XmpDate, XmpDateTime, XmpFile, XmpMeta,
-    XmpTime, XmpValue, xmp_gps, xmp_ns,
+    XmpTime, XmpValue, xmp_ns,
 };
 
 // Namesapce for "taglists"
@@ -44,14 +47,7 @@ const DIGIKAM_NS: &str = "http://www.digikam.org/ns/1.0/";
 const DIGIKAM_TAGSLIST: &str = "TagsList";
 
 // Default species/tags to exclude from temporal independence analysis
-const DEFAULT_EXCLUDE_TAGS: &[&str] = &[
-    "",
-    "Blank",
-    "Useless data",
-    "Unidentified",
-    "Unknown",
-    "Blur",
-];
+const DEFAULT_EXCLUDE_TAGS: &[&str] = &["Blank", "Useless data", "Unidentified", "Unknown", "Blur"];
 
 struct NumericFilteringHandler;
 impl ConditionalEventHandler for NumericFilteringHandler {
@@ -163,35 +159,9 @@ fn strip_xmp_datetime_timezone(
     Ok(())
 }
 
-fn parse_xmp_gps_coordinate(raw: &str, property: &str) -> Option<f64> {
-    match property {
-        "GPSLatitude" => xmp_gps::exif_latitude_to_decimal(raw).or_else(|| raw.parse().ok()),
-        "GPSLongitude" => xmp_gps::exif_longitude_to_decimal(raw).or_else(|| raw.parse().ok()),
-        _ => None,
-    }
-}
-
-fn format_coordinate(coordinate: f64) -> String {
-    format!("{coordinate:.6}")
-}
-
-fn extract_xmp_gps_coordinates(xmp: &XmpMeta) -> (Option<String>, Option<String>) {
-    let latitude_raw = xmp
-        .property(xmp_ns::EXIF, "GPSLatitude")
-        .map(|value| value.value);
-    let longitude_raw = xmp
-        .property(xmp_ns::EXIF, "GPSLongitude")
-        .map(|value| value.value);
-    let latitude = latitude_raw
-        .as_deref()
-        .and_then(|raw| parse_xmp_gps_coordinate(raw, "GPSLatitude"))
-        .map(format_coordinate);
-    let longitude = longitude_raw
-        .as_deref()
-        .and_then(|raw| parse_xmp_gps_coordinate(raw, "GPSLongitude"))
-        .map(format_coordinate);
-    (latitude, longitude)
-}
+mod comment_gps;
+mod coordinates;
+use coordinates::{Coordinates, coordinates};
 
 /// The path level of the deployment: `level` when given (`--deployment-level`), otherwise asked on a terminal
 /// with the detected level as default, otherwise the detected level.
@@ -332,9 +302,9 @@ fn init_one(media: &Path) -> anyhow::Result<InitRow> {
         if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
             row.datetime = csv_datetime(&value.value)?;
         }
-        let (latitude, longitude) = extract_xmp_gps_coordinates(&xmp);
-        row.latitude = latitude.unwrap_or_default();
-        row.longitude = longitude.unwrap_or_default();
+        (row.latitude, row.longitude) = coordinates(read_media_xmp(media)?.as_ref(), Some(media))
+            .map(Coordinates::csv)
+            .unwrap_or_default();
         row.xmp_status = "existing";
         return Ok(row);
     }
@@ -364,29 +334,24 @@ fn sidecar_from_media(
     row: &mut InitRow,
     media_modified_time: Option<&str>,
 ) -> anyhow::Result<XmpMeta> {
-    let mut media_xmp = XmpFile::new()?;
-    media_xmp
-        .open_file(media, OpenFileOptions::default())
-        .map_err(|err| anyhow::anyhow!("Failed to open file: {err}"))?;
-    let xmp_result = (|| -> anyhow::Result<XmpMeta> {
-        let mut xmp = media_xmp.xmp().unwrap_or_default();
-        if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
-            row.embedded_datetime_original_raw = csv_datetime(&value.value)?;
-            row.datetime = row.embedded_datetime_original_raw.clone();
-        }
-        if let Some(value) = xmp.property_date(xmp_ns::XMP, "CreateDate") {
-            row.embedded_create_date_raw = csv_datetime(&value.value)?;
-        }
-        let (latitude, longitude) = extract_xmp_gps_coordinates(&xmp);
-        row.latitude = latitude.unwrap_or_default();
-        row.longitude = longitude.unwrap_or_default();
-        // Workaround for Exiv2 not recognizing this EXIF field in sidecars.
-        xmp.delete_property(xmp_ns::EXIF, "DeviceSettingDescription")
-            .map_err(anyhow::Error::from)?;
-        Ok(xmp)
-    })();
-    let mut xmp = finalize_xmp_file(&mut media_xmp, xmp_result)?;
-
+    let mut xmp = read_media_xmp(media)?.unwrap_or_default();
+    if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
+        row.embedded_datetime_original_raw = csv_datetime(&value.value)?;
+        row.datetime = row.embedded_datetime_original_raw.clone();
+    }
+    if let Some(value) = xmp.property_date(xmp_ns::XMP, "CreateDate") {
+        row.embedded_create_date_raw = csv_datetime(&value.value)?;
+    }
+    if let Some(gps) = coordinates(Some(&xmp), Some(media)) {
+        gps.write(&mut xmp)?;
+        (row.latitude, row.longitude) = gps.csv();
+    } else {
+        xmp.delete_property(xmp_ns::EXIF, "GPSLatitude")?;
+        xmp.delete_property(xmp_ns::EXIF, "GPSLongitude")?;
+    }
+    // Workaround for Exiv2 not recognizing this EXIF field in sidecars.
+    xmp.delete_property(xmp_ns::EXIF, "DeviceSettingDescription")
+        .map_err(anyhow::Error::from)?;
     let has_datetime_original = xmp.property(xmp_ns::EXIF, "DateTimeOriginal").is_some();
     let has_metadata_date = xmp.property(xmp_ns::XMP, "MetadataDate").is_some();
     if !has_datetime_original && !has_metadata_date {
@@ -524,14 +489,75 @@ type Metadata = (
     String, // rating
 );
 
-fn retrieve_metadata(file_path: &Path, debug_mode: bool) -> anyhow::Result<Metadata> {
-    // Retrieve metadata from given file
-    // species, individual, bodypart, sex, count in digikam taglist / adobe hierarchicalsubject (species only), subject (for debugging),
-    // datetime, datetime_digitized, rating and file modified time
+pub(crate) fn read_xmp(file_path: &Path) -> anyhow::Result<XmpMeta> {
+    let bytes = fs::read(file_path)?;
+    let content = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        anyhow::ensure!(bytes.len() % 2 == 0, "Truncated UTF-16 sidecar");
+        let decode = if bytes[0] == 0xff {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        String::from_utf16(
+            &bytes[2..]
+                .chunks_exact(2)
+                .map(|b| decode([b[0], b[1]]))
+                .collect::<Vec<_>>(),
+        )?
+    } else {
+        String::from_utf8(bytes)?
+    };
+    // An XMP packet can wrap an XML document with its own declaration.
+    // The declaration must be first when handing the document to XML parsers.
+    let content = content.trim_start_matches('\u{feff}');
+    let xml = content
+        .strip_prefix("<?xpacket ")
+        .and_then(|packet| packet.split_once("?>"))
+        .map(|(_, document)| document.trim_start())
+        .filter(|document| document.starts_with("<?xml "))
+        .unwrap_or(content);
+    let doc = roxmltree::Document::parse(xml)?;
+    anyhow::ensure!(
+        doc.descendants()
+            .any(|e| e.has_tag_name((xmp_ns::RDF, "RDF"))),
+        "Sidecar has no XMP RDF element"
+    );
+    // The root is already UTF-8. Passing the original UTF-16 declaration to the
+    // toolkit can silently return empty metadata when it reinterprets the bytes.
+    Ok(XmpMeta::from_str_with_options(
+        &xml[doc.root_element().range()],
+        FromStrOptions::default(),
+    )?)
+}
 
-    let mut f = XmpFile::new()?;
-    f.open_file(file_path, OpenFileOptions::default())?;
+fn retrieve_metadata(file_path: &Path, debug_mode: bool, gps: bool) -> anyhow::Result<Metadata> {
+    if ResourceType::Xmp.is_resource(file_path) {
+        return metadata_fields(file_path, debug_mode, gps, None, Some(read_xmp(file_path)?));
+    }
+    metadata_fields(
+        file_path,
+        debug_mode,
+        gps,
+        Some(file_path),
+        read_media_xmp(file_path)?,
+    )
+}
 
+fn read_media_xmp(media: &Path) -> anyhow::Result<Option<XmpMeta>> {
+    let mut file = XmpFile::new()?;
+    file.open_file(media, OpenFileOptions::default())
+        .with_context(|| format!("Failed to open {}", media.display()))?;
+    let xmp = file.xmp();
+    finalize_xmp_file(&mut file, Ok(xmp))
+}
+
+fn metadata_fields(
+    file_path: &Path,
+    debug_mode: bool,
+    gps: bool,
+    media: Option<&Path>,
+    xmp: Option<XmpMeta>,
+) -> anyhow::Result<Metadata> {
     let mut species: Vec<String> = Vec::new();
     let mut individuals: Vec<String> = Vec::new();
     let mut count: Vec<String> = Vec::new();
@@ -539,8 +565,13 @@ fn retrieve_metadata(file_path: &Path, debug_mode: bool) -> anyhow::Result<Metad
     let mut bodyparts: Vec<String> = Vec::new();
     let mut subjects: Vec<String> = Vec::new(); // for old digikam vesrion?
     let mut datetime = String::new();
-    let mut latitude = String::new();
-    let mut longitude = String::new();
+    let (latitude, longitude) = if gps {
+        coordinates(xmp.as_ref(), media)
+            .map(Coordinates::csv)
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     // let mut datetime_digitized = String::new();
     let mut time_modified = String::new();
     let mut rating = String::new();
@@ -557,104 +588,152 @@ fn retrieve_metadata(file_path: &Path, debug_mode: bool) -> anyhow::Result<Metad
         let file_modified_time: DateTime<Local> = file_metadata.modified()?.into();
         time_modified = file_modified_time.format("%Y-%m-%dT%H:%M:%S").to_string();
     }
-    let metadata_result = (|| -> anyhow::Result<Metadata> {
-        if let Some(xmp) = f.xmp() {
-            if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
+    if let Some(xmp) = xmp {
+        if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
+            datetime = ignore_timezone(value.value.to_string())?;
+        } else if let Some(value) = xmp.property_date(xmp_ns::XMP, "CreateDate") {
+            // Workaround for video files, as some manufacturer only write to xmp:CreateDate
+            // And timezone is ignored for they write UTC-8 time but label as UTC
+            // i.e. we follow time shown in the picture without considering timezone in metadata
+            // Ignore 0 timestamp in QuickTime:CreateDate, i.e. not start with 1904 and 1970
+            if !value.value.to_string().starts_with("1904")
+                && !value.value.to_string().starts_with("1970")
+            {
                 datetime = ignore_timezone(value.value.to_string())?;
-            } else if let Some(value) = xmp.property_date(xmp_ns::XMP, "CreateDate") {
-                // Workaround for video files, as some manufacturer only write to xmp:CreateDate
-                // And timezone is ignored for they write UTC-8 time but label as UTC
-                // i.e. we follow time shown in the picture without considering timezone in metadata
-                // Ignore 0 timestamp in QuickTime:CreateDate, i.e. not start with 1904 and 1970
-                if !value.value.to_string().starts_with("1904")
-                    && !value.value.to_string().starts_with("1970")
-                {
-                    datetime = ignore_timezone(value.value.to_string())?;
-                }
-            }
-            // if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeDigitized") {
-            //     datetime_digitized = ignore_timezone(value.value.to_string())?;
-            // }
-            if let Some(value) = xmp.property(xmp_ns::XMP, "Rating") {
-                rating = value.value.to_string();
-            }
-            let (gps_latitude, gps_longitude) = extract_xmp_gps_coordinates(&xmp);
-            latitude = gps_latitude.unwrap_or_default();
-            longitude = gps_longitude.unwrap_or_default();
-            if debug_mode {
-                for property in xmp.property_array(xmp_ns::DC, "subject") {
-                    subjects.push(property.value.to_string());
-                }
-            }
-
-            // use adobe hierarchicalSubject if available (digikam also writes to this field)
-            for property in xmp.property_array(LIGHTROOM_NS, LR_HIERARCHICAL_SUBJECT) {
-                let tag = property.value;
-                if tag.starts_with(TagType::Species.adobe_tag_prefix()) {
-                    species.push(
-                        tag.strip_prefix(TagType::Species.adobe_tag_prefix())
-                            .unwrap()
-                            .to_string(),
-                    );
-                } else if tag.starts_with(TagType::Individual.adobe_tag_prefix()) {
-                    individuals.push(
-                        tag.strip_prefix(TagType::Individual.adobe_tag_prefix())
-                            .unwrap()
-                            .to_string(),
-                    );
-                } else if tag.starts_with(TagType::Count.adobe_tag_prefix()) {
-                    count.push(
-                        tag.strip_prefix(TagType::Count.adobe_tag_prefix())
-                            .unwrap()
-                            .to_string(),
-                    );
-                } else if tag.starts_with(TagType::Sex.adobe_tag_prefix()) {
-                    sex.push(
-                        tag.strip_prefix(TagType::Sex.adobe_tag_prefix())
-                            .unwrap()
-                            .to_string(),
-                    );
-                } else if tag.starts_with(TagType::Bodypart.adobe_tag_prefix()) {
-                    bodyparts.push(
-                        tag.strip_prefix(TagType::Bodypart.adobe_tag_prefix())
-                            .unwrap()
-                            .to_string(),
-                    );
-                }
             }
         }
-        Ok((
-            species,
-            individuals,
-            count,
-            sex,
-            bodyparts,
-            subjects,
-            datetime,
-            latitude,
-            longitude,
-            // datetime_digitized,
-            time_modified,
-            rating,
-        ))
-    })();
-    finalize_xmp_file(&mut f, metadata_result)
+        // if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeDigitized") {
+        //     datetime_digitized = ignore_timezone(value.value.to_string())?;
+        // }
+        if let Some(value) = xmp.property(xmp_ns::XMP, "Rating") {
+            rating = value.value.to_string();
+        }
+        if debug_mode {
+            for property in xmp.property_array(xmp_ns::DC, "subject") {
+                subjects.push(property.value.to_string());
+            }
+        }
+
+        // use adobe hierarchicalSubject if available (digikam also writes to this field)
+        for property in xmp.property_array(LIGHTROOM_NS, LR_HIERARCHICAL_SUBJECT) {
+            let tag = property.value;
+            if tag.starts_with(TagType::Species.adobe_tag_prefix()) {
+                species.push(
+                    tag.strip_prefix(TagType::Species.adobe_tag_prefix())
+                        .unwrap()
+                        .to_string(),
+                );
+            } else if tag.starts_with(TagType::Individual.adobe_tag_prefix()) {
+                individuals.push(
+                    tag.strip_prefix(TagType::Individual.adobe_tag_prefix())
+                        .unwrap()
+                        .to_string(),
+                );
+            } else if tag.starts_with(TagType::Count.adobe_tag_prefix()) {
+                count.push(
+                    tag.strip_prefix(TagType::Count.adobe_tag_prefix())
+                        .unwrap()
+                        .to_string(),
+                );
+            } else if tag.starts_with(TagType::Sex.adobe_tag_prefix()) {
+                sex.push(
+                    tag.strip_prefix(TagType::Sex.adobe_tag_prefix())
+                        .unwrap()
+                        .to_string(),
+                );
+            } else if tag.starts_with(TagType::Bodypart.adobe_tag_prefix()) {
+                bodyparts.push(
+                    tag.strip_prefix(TagType::Bodypart.adobe_tag_prefix())
+                        .unwrap()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok((
+        species,
+        individuals,
+        count,
+        sex,
+        bodyparts,
+        subjects,
+        datetime,
+        latitude,
+        longitude,
+        // datetime_digitized,
+        time_modified,
+        rating,
+    ))
+}
+
+fn observe_list_paths(
+    csv_path: &Path,
+    root: &Path,
+    resource_type: ResourceType,
+    media_filter: ResourceType,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let table = CsvReadOptions::default()
+        .with_infer_schema_length(Some(0))
+        .try_into_reader_with_file_path(Some(csv_path.to_owned()))
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("Opening {}", csv_path.display()))?
+        .finish()
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("Reading {}", csv_path.display()))?;
+    reject_duplicate_csv_columns(&table)?;
+    let values = table
+        .column(PATH_COLUMN)
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("Missing path column in {}", csv_path.display()))?
+        .str()?;
+    let mut paths = BTreeSet::new();
+    for (row, value) in values.iter().enumerate() {
+        let value = value.unwrap_or_default();
+        anyhow::ensure!(
+            !value.trim().is_empty(),
+            "Empty path in {} at row {}",
+            csv_path.display(),
+            row + 2
+        );
+        let path = root.join(value);
+        let media = underlying_media_path(&path);
+        let sidecars = matches!(resource_type, ResourceType::Xmp);
+        let orphan = sidecars
+            && ResourceType::Xmp.is_resource(&path)
+            && matches!(media_filter, ResourceType::Media);
+        if media_filter.is_resource(&media) || orphan {
+            paths.insert(if sidecars { sidecar_for(path) } else { media });
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ObserveOptions {
+    pub debug: bool,
+    pub gps: bool,
+    pub deployment_level: Option<i32>,
+    pub id_species: Option<Vec<String>>,
 }
 
 pub fn get_classifications(
     file_dir: PathBuf,
     output_dir: PathBuf,
     resource_type: ResourceType,
-    debug_mode: bool,
-    volunteer_mode: bool, //TODO: make a mode argument
-    deployment_level: Option<i32>,
-    id_species: Option<Vec<String>>,
+    options: ObserveOptions,
+    list: Option<(&Path, ResourceType)>,
 ) -> anyhow::Result<()> {
-    // Get tag info from the old digikam workflow in shanshui
-    // by enumerating file_dir and read xmp metadata from resources
-
-    let file_paths = path_enumerate(file_dir.clone(), resource_type, None);
-    fs::create_dir_all(output_dir.clone())?;
+    let ObserveOptions {
+        debug: debug_mode,
+        gps,
+        deployment_level,
+        id_species,
+    } = options;
+    let file_paths = match list {
+        Some((csv, filter)) => observe_list_paths(csv, &file_dir, resource_type, filter)?,
+        None => path_enumerate(file_dir.clone(), resource_type, None),
+    };
+    fs::create_dir_all(&output_dir)?;
     // Debug mode doubles as the info-table workflow (cf. xmp init --info):
     // ask which path level is the deployment so raw.csv gains a deployment column.
     let deploy_path_index = if debug_mode && !file_paths.is_empty() {
@@ -672,48 +751,23 @@ pub fn get_classifications(
     } else {
         None
     };
-    // Determine output filename based on parameters
-    let output_suffix = if volunteer_mode {
-        String::new()
-    } else {
-        let file_name = file_dir
-            .file_name()
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_else(|| std::borrow::Cow::Borrowed("unk")); // For root dir
+    let file_name = file_dir.file_name().map_or_else(
+        || std::borrow::Cow::Borrowed("unk"),
+        |name| name.to_string_lossy(),
+    );
+    let output_suffix = format!(
+        "_{}_{}_{}.csv",
+        file_name,
+        resource_type.to_string().to_lowercase(),
+        Local::now().format("%Y%m%d%H%M%S"),
+    );
 
-        let suffix = format!(
-            "_{}_{}_{}.csv",
-            file_name,
-            resource_type.to_string().to_lowercase(),
-            Local::now().format("%Y%m%d%H%M%S"),
-        );
-        suffix
-    };
-
-    let image_paths: Vec<String> = file_paths
-        .iter()
-        .map(|x| x.to_string_lossy().into_owned())
-        .collect();
-    let image_filenames: Vec<String> = file_paths
-        .iter()
-        .map(|x| x.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
     let warnings = WarningCollector::default();
-    // Keep resources whose media_type cannot be inferred (e.g. orphan sidecars
-    // like orphan.xmp) in the output, with an empty media_type.
-    let media_types: Vec<String> = file_paths
-        .iter()
-        .map(|path| match infer_media_type(path) {
-            Ok(media_type) => media_type.to_string(),
-            Err(_) => {
-                warnings.warn_plain(format!(
-                    "cannot infer media_type of {}, leaving it empty",
-                    path.display()
-                ));
-                String::new()
-            }
-        })
-        .collect();
+    let mut image_paths = Vec::new();
+    let mut image_filenames = Vec::new();
+    let mut media_types = Vec::new();
+    let mut statuses = Vec::new();
+    let mut errors = Vec::new();
     let num_images = file_paths.len();
     println!("Total {resource_type}: {num_images}.");
     let pb = crate::ui::progress_bar(num_images as u64, "read");
@@ -734,7 +788,7 @@ pub fn get_classifications(
     let result: Vec<_> = (0..num_images)
         .into_par_iter()
         .map(|i| {
-            match retrieve_metadata(&file_paths[i], debug_mode) {
+            match retrieve_metadata(&file_paths[i], debug_mode, gps) {
                 Ok((
                     species,
                     individuals,
@@ -750,7 +804,7 @@ pub fn get_classifications(
                     rating,
                 )) => {
                     pb.inc(1);
-                    (
+                    Ok((
                         species.join("|"),
                         individuals.join("|"),
                         count.join("|"),
@@ -763,29 +817,42 @@ pub fn get_classifications(
                         // datetime_digitized,
                         time_modified,
                         rating,
-                    )
+                    ))
                 }
                 Err(error) => {
+                    crate::ui::file_error(&file_paths[i], &error);
                     warnings.warn(&pb, format!("{} in {}", error, file_paths[i].display()));
                     pb.inc(1);
-                    (
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                        "".to_string(),
-                    )
+                    Err(error.to_string())
                 }
             }
         })
         .collect();
-    for tag in result {
+    for (path, tag) in file_paths.iter().zip(result) {
+        let tag = match tag {
+            Ok(tag) => {
+                statuses.push(READ_SUCCEEDED);
+                errors.push(None);
+                tag
+            }
+            Err(message) => {
+                statuses.push(READ_FAILED);
+                errors.push(Some(message));
+                Default::default()
+            }
+        };
+        image_paths.push(path.to_string_lossy().into_owned());
+        image_filenames.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        media_types.push(match infer_media_type(path) {
+            Ok(kind) => kind.to_string(),
+            Err(_) => {
+                warnings.warn_plain(format!(
+                    "cannot infer media_type of {}, leaving it empty",
+                    path.display()
+                ));
+                String::new()
+            }
+        });
         species_tags.push(tag.0);
         individual_tags.push(tag.1);
         count_tags.push(tag.2);
@@ -793,8 +860,10 @@ pub fn get_classifications(
         bodypart_tags.push(tag.4);
         subjects.push(tag.5);
         datetimes.push(tag.6);
-        latitudes.push(tag.7);
-        longitudes.push(tag.8);
+        if gps {
+            latitudes.push(tag.7);
+            longitudes.push(tag.8);
+        }
         // datetime_digitizeds.push(tag.7);
         time_modifieds.push(tag.9);
         ratings.push(tag.10);
@@ -809,19 +878,26 @@ pub fn get_classifications(
     let s_bodyparts = Column::new("bodypart_tags".into(), bodypart_tags);
     let s_subjects = Column::new(SUBJECTS_COLUMN.into(), subjects);
     let s_datetime = Column::new(DATETIME_COLUMN.into(), datetimes);
-    let s_latitude = Column::new(LATITUDE_COLUMN.into(), latitudes);
-    let s_longitude = Column::new(LONGITUDE_COLUMN.into(), longitudes);
     // let s_datetime_digitized = Column::new("datetime_digitized".into(), datetime_digitizeds);
     let s_time_modified = Column::new(TIME_MODIFIED_COLUMN.into(), time_modifieds);
     let s_rating = Column::new(RATING_COLUMN.into(), ratings);
 
     let df_raw_height = image_paths.len();
+    let failed = statuses
+        .iter()
+        .filter(|&&status| status == READ_FAILED)
+        .count();
+    let read = num_images - failed;
+    println!("{read} file(s) read, {failed} failed");
+    crate::ui::summary(serde_json::json!({"read": read, "failed": failed}));
     let mut df_raw = DataFrame::new(
         df_raw_height,
         vec![
             Column::new(PATH_COLUMN.into(), image_paths),
             Column::new(FILENAME_COLUMN.into(), image_filenames),
             Column::new(MEDIA_TYPE_COLUMN.into(), media_types),
+            Column::new(READ_STATUS_COLUMN.into(), statuses),
+            Column::new(READ_ERROR_COLUMN.into(), errors),
             s_species,
             s_individuals,
             s_count,
@@ -829,49 +905,14 @@ pub fn get_classifications(
             s_bodyparts,
             s_subjects,
             s_datetime,
-            s_latitude,
-            s_longitude,
             // s_datetime_digitized,
             s_time_modified,
             s_rating,
         ],
     )?;
-    if volunteer_mode {
-        // println!("{:?}", df_raw);
-        let mut df_empty_species = df_raw
-            .clone()
-            .lazy()
-            .filter(col("species_tags").eq(lit("")))
-            .collect()?;
-        let num_xmp = df_raw.height();
-        let num_tagged_sp = num_xmp - df_empty_species.height();
-        let progress = if num_xmp > 0 {
-            (num_tagged_sp as f64 / num_xmp as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        println!("Species Labeling Progress: {progress:.2}%");
-
-        let pb = ProgressBar::new(num_xmp as u64);
-        pb.set_prefix("Species Labeling Progress:");
-        pb.set_position(num_tagged_sp as u64);
-
-        println!("Untagged xmp: {}", df_empty_species.height());
-
-        let mut rl = rustyline::DefaultEditor::new()?;
-        let input = rl.readline("Save CSV of files with missing tags for review? (y/n): ")?;
-
-        if input.trim().eq_ignore_ascii_case("y") {
-            let mut file = std::fs::File::create("serval_check_empty.csv")?;
-            CsvWriter::new(&mut file)
-                .include_bom(true)
-                .finish(&mut df_empty_species)?;
-        } else {
-            println!("Skipping save.");
-        }
-
-        return Ok(());
+    if gps {
+        df_raw.with_column(Column::new(LATITUDE_COLUMN.into(), latitudes))?;
+        df_raw.with_column(Column::new(LONGITUDE_COLUMN.into(), longitudes))?;
     }
     let datetime_options = StrptimeOptions {
         // TODO: Serval does not include timezone info now
@@ -879,42 +920,42 @@ pub fn get_classifications(
         strict: false,
         ..Default::default()
     };
-    let df_split = df_raw
-        .clone()
-        .lazy()
-        .select([
-            col(PATH_COLUMN),
-            col(FILENAME_COLUMN),
-            col(MEDIA_TYPE_COLUMN),
-            col(DATETIME_COLUMN).str().strptime(
-                DataType::Datetime(TimeUnit::Milliseconds, None),
-                datetime_options.clone(),
+    let mut fields = vec![
+        col(PATH_COLUMN),
+        col(FILENAME_COLUMN),
+        col(READ_STATUS_COLUMN),
+        col(READ_ERROR_COLUMN),
+        col(MEDIA_TYPE_COLUMN),
+        col(DATETIME_COLUMN).str().strptime(
+            DataType::Datetime(TimeUnit::Milliseconds, None),
+            datetime_options.clone(),
+            lit("raise"),
+        ),
+        // col("datetime_digitized").str().strptime(
+        //     DataType::Datetime(TimeUnit::Milliseconds, None),
+        //     datetime_options.clone(),
+        //     lit("raise"),
+        // ),
+        col(TIME_MODIFIED_COLUMN)
+            .str()
+            .to_datetime(
+                Some(TimeUnit::Milliseconds),
+                None,
+                datetime_options,
                 lit("raise"),
-            ),
-            col(LATITUDE_COLUMN),
-            col(LONGITUDE_COLUMN),
-            // col("datetime_digitized").str().strptime(
-            //     DataType::Datetime(TimeUnit::Milliseconds, None),
-            //     datetime_options.clone(),
-            //     lit("raise"),
-            // ),
-            col(TIME_MODIFIED_COLUMN)
-                .str()
-                .to_datetime(
-                    Some(TimeUnit::Milliseconds),
-                    None,
-                    datetime_options,
-                    lit("raise"),
-                )
-                .dt()
-                .replace_time_zone(None, lit("raise"), NonExistent::Raise),
-            col("count_tags").alias(TagType::Count.col_name()),
-            col("sex_tags").alias(TagType::Sex.col_name()),
-            col("bodypart_tags").alias(TagType::Bodypart.col_name()),
-            col(SUBJECTS_COLUMN),
-            col(RATING_COLUMN),
-        ])
-        .collect()?;
+            )
+            .dt()
+            .replace_time_zone(None, lit("raise"), NonExistent::Raise),
+        col("count_tags").alias(TagType::Count.col_name()),
+        col("sex_tags").alias(TagType::Sex.col_name()),
+        col("bodypart_tags").alias(TagType::Bodypart.col_name()),
+        col(SUBJECTS_COLUMN),
+        col(RATING_COLUMN),
+    ];
+    if gps {
+        fields.extend([col(LATITUDE_COLUMN), col(LONGITUDE_COLUMN)]);
+    }
+    let df_split = df_raw.clone().lazy().select(fields).collect()?;
     let df_pairs = species_individual_pairs(
         df_raw.column(PATH_COLUMN)?.str()?,
         df_raw.column("species_tags")?.str()?,
@@ -973,8 +1014,7 @@ pub fn get_classifications(
     crate::ui::output("csv", &tags_csv_path, Some(df_flatten.height()));
 
     // Number of images per species (an image with three foxes counts once).
-    let mut df_count_species = df_flatten
-        .clone()
+    let mut df_count_species = exclude_failed_reads(df_flatten)?
         .lazy()
         .group_by([col(TagType::Species.col_name())])
         .agg([col(PATH_COLUMN).n_unique().alias("count")])
@@ -1243,6 +1283,7 @@ pub fn extract_with_unit(
         .try_into_reader_with_file_path(Some(csv_path))?
         .finish()?;
     reject_duplicate_csv_columns(&df)?;
+    let df = exclude_failed_reads(df)?;
     // Create default values for missing columns
     // TODO: https://github.com/pola-rs/polars/issues/18372, wait for polars ergonomic improve
     let required_columns = [
@@ -1361,7 +1402,7 @@ pub fn extract_with_unit(
         .replace_all(r"\.", "")?;
 
     let event_ids = if unit == ExtractUnit::Event {
-        Some(df_filtered.column("event_id")?.str()?)
+        Some(df_filtered.column(EVENT_ID_COLUMN)?.str()?)
     } else {
         None
     };
@@ -1471,7 +1512,7 @@ fn media_filter(filter_type: ExtractFilterType, filter_value: String) -> anyhow:
             ExtractFilterType::Path => col("path").is_not_null(),
             ExtractFilterType::Individual => col(TagType::Individual.col_name()).is_not_null(),
             ExtractFilterType::Rating => col("rating").is_not_null(),
-            ExtractFilterType::Event => col("event_id").is_not_null(),
+            ExtractFilterType::Event => col(EVENT_ID_COLUMN).is_not_null(),
             ExtractFilterType::Custom => col("custom").is_not_null(),
             ExtractFilterType::Advanced => {
                 return Err(anyhow::anyhow!(
@@ -1512,7 +1553,7 @@ fn media_filter(filter_type: ExtractFilterType, filter_value: String) -> anyhow:
                     col("rating").eq(lit(filter_value.clone()))
                 }
             }
-            ExtractFilterType::Event => col("event_id").eq(lit(filter_value.clone())),
+            ExtractFilterType::Event => col(EVENT_ID_COLUMN).eq(lit(filter_value.clone())),
             ExtractFilterType::Custom => col("custom").eq(lit(filter_value.clone())),
             ExtractFilterType::Advanced => {
                 // Parse the advanced filter expression
@@ -1539,11 +1580,11 @@ fn select_events(
     values: &BTreeSet<&str>,
 ) -> anyhow::Result<DataFrame> {
     let column = match kind {
-        ExtractFilterType::Species => crate::schema::SPECIES_COLUMN,
-        ExtractFilterType::Event => crate::schema::EVENT_ID_COLUMN,
+        ExtractFilterType::Species => SPECIES_COLUMN,
+        ExtractFilterType::Event => EVENT_ID_COLUMN,
         _ => anyhow::bail!("Event mode supports -f species or -f event"),
     };
-    let ids = df.column(crate::schema::EVENT_ID_COLUMN)?.str()?;
+    let ids = df.column(EVENT_ID_COLUMN)?.str()?;
     let mut selected = BTreeSet::new();
     for (id, value) in ids.iter().zip(df.column(column)?.str()?.iter()) {
         if let (Some(id), Some(value)) = (id, value)
@@ -1667,6 +1708,40 @@ pub struct CaptureOptions {
     pub deployment_level: Option<i32>,
 }
 
+/// Borrow the sorted columns directly so capture does not need a second
+/// copy of the table or a dictionary of integer deployment and target keys.
+fn capture_events(
+    observations: &DataFrame,
+    target: &str,
+    eligible: &BooleanChunked,
+    gap_minutes: i32,
+    measure_from: MeasureFrom,
+) -> anyhow::Result<capture::CaptureResult> {
+    let times = observations.column(DATETIME_COLUMN)?.datetime()?;
+    let ticks_per_minute = match times.time_unit() {
+        TimeUnit::Milliseconds => 60_000,
+        TimeUnit::Microseconds => 60_000_000,
+        TimeUnit::Nanoseconds => 60_000_000_000,
+    };
+    let gap = i64::from(gap_minutes)
+        .checked_mul(ticks_per_minute)
+        .context("Capture interval exceeds the timestamp range")?;
+    let method = match measure_from {
+        MeasureFrom::LastRecord => capture::MeasureFrom::LastRecord,
+        MeasureFrom::LastIndependent => capture::MeasureFrom::LastIndependent,
+    };
+    let rows = izip!(
+        eligible.iter(),
+        observations.column("deployment")?.str()?.iter(),
+        observations.column(target)?.str()?.iter(),
+        times.physical().iter()
+    )
+    .map(|(eligible, deployment, target, time)| {
+        eligible?.then_some(((deployment?, target?), time?))
+    });
+    Ok(capture::assign_sorted(rows, gap, method)?)
+}
+
 pub fn get_temporal_independence(
     csv_path: PathBuf,
     output_dir: PathBuf,
@@ -1708,8 +1783,8 @@ pub fn get_temporal_independence(
             ]))
             .with_parse_options(CsvParseOptions::default());
     } else {
-        read_opts =
-            read_opts.with_parse_options(CsvParseOptions::default().with_try_parse_dates(true));
+        // Parse observation times after failed rows have been excluded.
+        read_opts = read_opts.with_infer_schema_length(Some(0));
     }
     let df = match read_opts
         .try_into_reader_with_file_path(Some(csv_path))
@@ -1725,6 +1800,7 @@ pub fn get_temporal_independence(
                     ));
                 }
             } else {
+                df = exclude_failed_reads(df)?;
                 // Old tags.csv files call the column datetime_original.
                 if df.column(DATETIME_COLUMN).is_err() {
                     let _ = df.rename(LEGACY_DATETIME_COLUMN, DATETIME_COLUMN.into());
@@ -1736,13 +1812,18 @@ pub fn get_temporal_independence(
                         "Datetime column contains empty values, please fill them before proceeding."
                     ));
                 }
-                // Check if the datetime column is parsed correctly, i.e. the type is not str
-                if datetime_col.dtype() == &DataType::String {
-                    return Err(anyhow::anyhow!(
-                        "Datetime column parsing failed: column contains string data instead of datetime values.\n\
-                        Hint: Ensure the datetime format in your file matches the pattern 'yyyy-MM-dd HH:mm:ss'."
-                    ));
-                }
+                anyhow::ensure!(df.height() > 0, "No observations available for capture");
+                df = df
+                    .lazy()
+                    .with_column(col(DATETIME_COLUMN).str().to_datetime(
+                        None,
+                        None,
+                        StrptimeOptions::default(),
+                        lit("raise"),
+                    ))
+                    .collect()
+                    .map_err(anyhow::Error::from)
+                    .context("Parsing observation datetime (expected yyyy-MM-dd HH:mm:ss)")?;
             }
             df
         }
@@ -1808,10 +1889,6 @@ pub fn get_temporal_independence(
         }
         None => MeasureFrom::LastRecord,
     };
-    let delta_time_compared_to = match measure_from {
-        MeasureFrom::LastIndependent => "LastIndependentRecord",
-        MeasureFrom::LastRecord => "LastRecord",
-    };
     let by = match by {
         Some(by) => by,
         None if ask => {
@@ -1853,21 +1930,13 @@ pub fn get_temporal_independence(
         )?)
     };
 
-    let mut exclude_expr = lit(false);
-    for tag in DEFAULT_EXCLUDE_TAGS {
-        let tag_expr = if tag.is_empty() {
-            col(target.col_name()).eq(lit(""))
-        } else {
-            col(target.col_name()).str().starts_with(lit(*tag))
-        };
-        exclude_expr = exclude_expr.or(tag_expr);
-    }
-
-    // Data processing
-    let id_col_name = if camtrap_dp { "observationID" } else { "path" };
+    let id_column = if camtrap_dp {
+        "observationID"
+    } else {
+        PATH_COLUMN
+    };
     let df_deployment = if camtrap_dp {
-        let path_col = "observationID";
-        if df.column(path_col).is_err() {
+        if df.column(id_column).is_err() {
             return Err(anyhow::anyhow!(
                 "Missing observationID column in camtrap-dp input."
             ));
@@ -1894,20 +1963,18 @@ pub fn get_temporal_independence(
                 },
                 lit("raise"),
             )
-            .alias("time");
+            .alias(DATETIME_COLUMN);
         let df_deployment = df
-            .clone()
             .lazy()
             .select([
-                col(path_col).alias(id_col_name),
+                col(id_column),
                 col(DEPLOYMENT_ID_COLUMN).alias("deployment"),
                 time_expr,
                 col(target_col).alias(target.col_name()),
             ])
             .collect()?;
-        // eventStart nulls were rejected on read, so any null here is a parse failure
-        // that drop_nulls would otherwise silently discard.
-        let num_unparsed = df_deployment.column("time")?.null_count();
+        // Nulls were rejected on read, so any remaining null is a parse failure.
+        let num_unparsed = df_deployment.column(DATETIME_COLUMN)?.null_count();
         if num_unparsed > 0 {
             return Err(anyhow::anyhow!(
                 "{num_unparsed} eventStart value(s) could not be parsed: expected ISO-8601 like 2023-12-08T10:47:39+0800."
@@ -1917,190 +1984,83 @@ pub fn get_temporal_independence(
     } else {
         let deploy_path_index = deploy_path_index
             .ok_or_else(|| anyhow::anyhow!("Missing deployment path index selection"))?;
-        df.clone()
-            .lazy()
+        df.lazy()
             .select([
-                col(PATH_COLUMN).alias(id_col_name),
+                col(PATH_COLUMN),
                 deployment_from_path_expr(col(PATH_COLUMN), deploy_path_index).alias("deployment"),
-                col(DATETIME_COLUMN).alias("time"),
+                col(DATETIME_COLUMN),
                 col(target.col_name()),
             ])
             .collect()?
     };
 
-    let df_cleaned = if no_exclude {
-        df_deployment
-            .clone()
-            .lazy()
-            .drop_nulls(None)
-            .unique_stable(
-                Some(cols(vec![
-                    "deployment".to_string(),
-                    "time".to_string(),
-                    target.col_name().to_string(),
-                ])),
-                UniqueKeepStrategy::First,
-            )
-            .collect()?
-    } else {
-        df_deployment
-            .clone()
-            .lazy()
-            .drop_nulls(None)
-            .filter(exclude_expr.not())
-            .unique_stable(
-                Some(cols(vec![
-                    "deployment".to_string(),
-                    "time".to_string(),
-                    target.col_name().to_string(),
-                ])),
-                UniqueKeepStrategy::First,
-            )
-            .collect()?
-    };
-
-    // The temporal pass relies on contiguous [deployment, target] groups and ascending time.
-    // Keep the sort stable so exact duplicate keys preserve input order deterministically.
-    let df_sorted = df_cleaned.sort(
-        ["deployment", target.col_name(), "time"],
+    // Excluded observations stay in the events table with a null ID. For
+    // counts alone they can be discarded before sorting.
+    let mut eligible = col(id_column)
+        .is_not_null()
+        .and(col("deployment").is_not_null())
+        .and(col(target.col_name()).is_not_null());
+    if !no_exclude {
+        eligible = eligible.and(col(target.col_name()).neq(lit("")));
+        for prefix in DEFAULT_EXCLUDE_TAGS {
+            eligible = eligible.and(col(target.col_name()).str().starts_with(lit(*prefix)).not());
+        }
+    }
+    let sort_keys = ["deployment", target.col_name(), DATETIME_COLUMN];
+    let mut selected = df_deployment.lazy().with_column(eligible.alias("eligible"));
+    if !event {
+        // Without per-row IDs, only the first observation at each instant is needed.
+        selected = selected
+            .filter(col("eligible"))
+            .unique_stable(Some(cols(sort_keys)), UniqueKeepStrategy::First);
+    }
+    let mut observations = selected.collect()?.sort(
+        sort_keys,
         SortMultipleOptions::default().with_maintain_order(true),
     )?;
-
-    let df_capture_independent;
-    if delta_time_compared_to == "LastRecord" {
-        df_capture_independent = df_sorted
-            .clone()
-            .lazy()
-            .rolling(
-                col("time"),
-                [col("deployment"), col(target.col_name())],
-                RollingGroupOptions {
-                    period: Duration::parse(format!("{min_delta_time}m").as_str()),
-                    offset: Duration::parse(format!("-{min_delta_time}m").as_str()),
-                    closed_window: ClosedWindow::Right,
-                    ..Default::default()
-                },
-            )
-            .agg([
-                col(target.col_name()).count().alias("count"),
-                col(id_col_name).last(),
-            ])
-            .filter(col("count").eq(lit(1)))
-            .select([
-                col(id_col_name),
-                col("deployment"),
-                col("time"),
-                col(target.col_name()),
-            ])
-            .collect()?;
-        println!("{df_capture_independent}");
-    } else {
-        if df_sorted.height() == 0 {
-            return Err(anyhow::anyhow!(
-                "No records remain after filtering empty/default tags."
-            ));
-        }
-        let time_col = df_sorted.column("time")?.datetime()?;
-        let target_col = df_sorted.column(target.col_name())?.str()?;
-        let deploy_col = df_sorted.column("deployment")?.str()?;
-        let ticks_per_minute: i64 = match time_col.time_unit() {
-            TimeUnit::Milliseconds => 60_000,
-            TimeUnit::Microseconds => 60_000_000,
-            TimeUnit::Nanoseconds => 60_000_000_000,
-        };
-        let min_delta_ticks = i64::from(min_delta_time) * ticks_per_minute;
-
-        // Get temporal independent records
-        let mut capture_independent = Vec::with_capacity(df_sorted.height());
-        let mut last_indep: Option<(i64, &str, &str)> = None;
-        for (time, species, deployment) in izip!(
-            time_col.physical().iter(),
-            target_col.iter(),
-            deploy_col.iter()
-        ) {
-            let (time, species, deployment) = (
-                time.ok_or_else(|| anyhow::anyhow!("Unexpected null time value"))?,
-                species.ok_or_else(|| anyhow::anyhow!("Unexpected null target tag"))?,
-                deployment.ok_or_else(|| anyhow::anyhow!("Unexpected null deployment"))?,
-            );
-            let independent = match last_indep {
-                Some((last_time, last_species, last_deployment)) => {
-                    species != last_species
-                        || deployment != last_deployment
-                        || time - last_time >= min_delta_ticks
-                }
-                None => true,
-            };
-            if independent {
-                last_indep = Some((time, species, deployment));
-            }
-            capture_independent.push(independent);
-        }
-
-        df_capture_independent = df_sorted
-            .lazy()
-            .filter(Series::new("independent".into(), capture_independent).lit())
-            .collect()?;
-        println!("{df_capture_independent}");
-    }
-
-    // Include parameters in the output filename, LIR: Last Independent Record, LR: Last Record
-    let output_suffix = format!(
-        "_{}_{}m_{}.csv",
-        target.to_string().to_lowercase(),
+    let eligible = observations.drop_in_place("eligible")?;
+    let result = capture_events(
+        &observations,
+        target.col_name(),
+        eligible.bool()?,
         min_delta_time,
-        if delta_time_compared_to == "LastIndependentRecord" {
-            "LIR"
-        } else {
-            "LR"
-        },
+        measure_from,
+    )?;
+    if result.first_rows.is_empty() && measure_from == MeasureFrom::LastIndependent {
+        anyhow::bail!("No records remain after filtering empty/default tags.");
+    }
+    let first_rows = IdxCa::from_iter_values(
+        "first_rows".into(),
+        result.first_rows.into_iter().map(|index| index as IdxSize),
+    );
+    let mut df_capture_independent = observations.take(&first_rows)?;
+    println!("{df_capture_independent}");
+
+    let method = match measure_from {
+        MeasureFrom::LastIndependent => "LIR",
+        MeasureFrom::LastRecord => "LR",
+    };
+    let output_suffix = format!(
+        "_{}_{min_delta_time}m_{method}.csv",
+        target.to_string().to_lowercase(),
     );
     fs::create_dir_all(output_dir.clone())?;
     let filename = format!("temporal-independence{output_suffix}");
     let mut file = std::fs::File::create(output_dir.join(filename.clone()))?;
-    // The time column is `datetime` in every table Serval writes, as in tags.csv (Caracal reads it by that name).
-    let mut df_written = df_capture_independent.clone();
-    df_written.rename("time", DATETIME_COLUMN.into())?;
     CsvWriter::new(&mut file)
         .include_bom(true)
         .with_datetime_format(Some("%Y-%m-%d %H:%M:%S".into()))
-        .finish(&mut df_written)?;
+        .finish(&mut df_capture_independent)?;
     crate::ui::output("csv", &output_dir.join(&filename), None);
 
     if event {
-        let df_events = df_capture_independent.with_row_index("event_id".into(), Some(1))?;
-        let by_columns = &[target.col_name(), "deployment"];
-        let df_raw_sorted = df_deployment.sort(
-            ["deployment", target.col_name(), "time"],
-            SortMultipleOptions::default().with_maintain_order(true),
-        )?;
-        let mut df_with_events = df_raw_sorted.join_asof_by(
-            &df_events,
-            "time",
-            "time",
-            by_columns,
-            by_columns,
-            AsofStrategy::Backward,
-            None,
-            true,
-            false, // Sortedness of columns cannot be checked when 'by' groups provided
-        )?;
-        df_with_events = df_with_events
-            .lazy()
-            .select([
-                col(id_col_name),
-                col("deployment"),
-                col("time").alias(DATETIME_COLUMN),
-                col(target.col_name()),
-                col("event_id"),
-            ])
-            .collect()?;
+        observations.with_column(Column::new(EVENT_ID_COLUMN.into(), result.event_by_row))?;
         let filename = format!("events{output_suffix}");
         let mut file = std::fs::File::create(output_dir.join(filename.clone()))?;
         CsvWriter::new(&mut file)
             .include_bom(true)
             .with_datetime_format(Some("%Y-%m-%d %H:%M:%S".into()))
-            .finish(&mut df_with_events.clone())?;
+            .finish(&mut observations)?;
         crate::ui::output("csv", &output_dir.join(&filename), None);
     }
 
@@ -2146,12 +2106,6 @@ struct UpdateOp {
     row: usize,
     old: String,
     new: String,
-}
-
-fn read_xmp(file_path: &Path) -> anyhow::Result<XmpMeta> {
-    let xmp_content = fs::read_to_string(file_path)?;
-    XmpMeta::from_str_with_options(&xmp_content, FromStrOptions::default())
-        .map_err(|e| anyhow::anyhow!("Failed to parse XMP: {e:?}"))
 }
 
 /// Apply all update rows of one file to `xmp`, judged against its current
@@ -2366,18 +2320,12 @@ pub fn update_tags(csv_path: PathBuf, update_type: XmpUpdateType) -> anyhow::Res
     let tag_column_name = update_type.col_name();
     let df = CsvReadOptions::default()
         .with_infer_schema_length(Some(0))
-        .with_columns(csv_projection_columns(&[
-            PATH_COLUMN,
-            XMP_UPDATE_COLUMN,
-            tag_column_name,
-        ]))
         .with_ignore_errors(false)
         .try_into_reader_with_file_path(Some(csv_path))?
         .finish()?;
     reject_duplicate_csv_columns(&df)?;
 
-    let df_filtered = df
-        .with_row_index(ROW_COLUMN.into(), Some(2))?
+    let df_filtered = exclude_failed_reads(df.with_row_index(ROW_COLUMN.into(), Some(2))?)?
         .lazy()
         .filter(col(XMP_UPDATE_COLUMN).is_not_null())
         .select([
@@ -2571,17 +2519,13 @@ fn report_updates(counts: &UpdateCounts) {
 /// same check-first and rerun behavior as `update_tags`.
 pub fn update_datetime(csv_path: PathBuf) -> anyhow::Result<()> {
     let df = CsvReadOptions::default()
-        .with_columns(csv_projection_columns(&[
-            PATH_COLUMN,
-            XMP_UPDATE_DATETIME_COLUMN,
-        ]))
+        .with_infer_schema_length(Some(0))
         .with_ignore_errors(false)
         .try_into_reader_with_file_path(Some(csv_path))?
         .finish()?;
     reject_duplicate_csv_columns(&df)?;
 
-    let df_filtered = df
-        .with_row_index(ROW_COLUMN.into(), Some(2))?
+    let df_filtered = exclude_failed_reads(df.with_row_index(ROW_COLUMN.into(), Some(2))?)?
         .lazy()
         .filter(col(XMP_UPDATE_DATETIME_COLUMN).is_not_null())
         .select([
@@ -2765,7 +2709,15 @@ pub fn write_tags(
     let mut order: Vec<PathBuf> = Vec::new();
     let mut desired: std::collections::HashMap<PathBuf, (Desired, Vec<usize>, Vec<String>)> =
         Default::default();
+    let statuses = df
+        .column(READ_STATUS_COLUMN)
+        .ok()
+        .map(|c| c.str())
+        .transpose()?;
     for i in 0..df.height() {
+        if statuses.and_then(|s| s.get(i)) == Some(READ_FAILED) {
+            continue;
+        }
         let row = i + 2; // the header is line 1
         let Some(path) = paths.get(i).map(str::trim).filter(|p| !p.is_empty()) else {
             warnings.warn_plain(format!("Missing path (row {row}), skipping."));
@@ -3438,6 +3390,31 @@ fn add_missing(list: &mut Vec<String>, values: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_xmp_packets_with_declared_utf16_byte_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.jpg.xmp");
+        for (encoding, encode) in [
+            ("UTF-16LE", u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ("UTF-16BE", u16::to_be_bytes),
+        ] {
+            let declaration = format!("?>\n<?xml version=\"1.0\" encoding=\"{encoding}\"?>");
+            let xml = include_str!("../assets/dummy.xmp").replacen("?>", &declaration, 1);
+            let bytes: Vec<_> = std::iter::once(0xfeff)
+                .chain(xml.encode_utf16())
+                .flat_map(encode)
+                .collect();
+            fs::write(&path, bytes).unwrap();
+            let meta = read_xmp(&path).unwrap();
+            assert_eq!(
+                meta.property(xmp_ns::EXIF, "DateTimeOriginal")
+                    .unwrap()
+                    .value,
+                "2023-12-19T22:19:50"
+            );
+        }
+    }
 
     #[test]
     fn backups_within_one_second_do_not_overwrite() {

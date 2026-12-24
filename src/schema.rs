@@ -21,6 +21,11 @@ pub const SUBJECTS_COLUMN: &str = "subjects";
 pub const TIME_MODIFIED_COLUMN: &str = "time_modified";
 pub const EVENT_ID_COLUMN: &str = "event_id";
 pub const DEPLOYMENT_ID_COLUMN: &str = "deploymentID";
+pub const READ_STATUS_COLUMN: &str = "read_status";
+pub const READ_ERROR_COLUMN: &str = "read_error";
+pub const READ_SUCCEEDED: &str = "succeeded";
+pub const READ_FAILED: &str = "failed";
+/// Full header in output order. Latitude and longitude are present only for GPS observations.
 pub const CANONICAL_TAGS_HEADER: &[&str] = &[
     PATH_COLUMN,
     FILENAME_COLUMN,
@@ -37,6 +42,8 @@ pub const CANONICAL_TAGS_HEADER: &[&str] = &[
     CUSTOM_COLUMN,
     XMP_UPDATE_COLUMN,
     XMP_UPDATE_DATETIME_COLUMN,
+    READ_STATUS_COLUMN,
+    READ_ERROR_COLUMN,
 ];
 
 pub const LEGACY_DATETIME_COLUMN: &str = "datetime_original";
@@ -88,27 +95,33 @@ pub fn infer_media_type(path: &Path) -> anyhow::Result<&'static str> {
 }
 
 pub fn canonicalize_observe_tags_df(df: DataFrame) -> PolarsResult<DataFrame> {
-    let missing_columns = CANONICAL_TAGS_HEADER
+    let gps = df.get_column_index(LATITUDE_COLUMN).is_some();
+    let header = CANONICAL_TAGS_HEADER
         .iter()
-        .filter(|col| {
-            !df.get_column_names()
-                .iter()
-                .any(|name| name.as_str() == **col)
+        .copied()
+        .filter(|name| gps || !matches!(*name, LATITUDE_COLUMN | LONGITUDE_COLUMN));
+    let columns = header
+        .map(|name| {
+            if df.get_column_index(name).is_some() {
+                col(name)
+            } else {
+                lit("").alias(name)
+            }
         })
-        .map(|col| lit("").alias(*col))
         .collect::<Vec<_>>();
+    df.lazy().select(columns).collect()
+}
 
-    let mut df_lazy = df.lazy();
-    if !missing_columns.is_empty() {
-        df_lazy = df_lazy.with_columns(missing_columns);
+/// Legacy tables lack read_status. Only an explicit failure excludes a row.
+pub fn exclude_failed_reads(df: DataFrame) -> PolarsResult<DataFrame> {
+    if df.get_column_index(READ_STATUS_COLUMN).is_none() {
+        return Ok(df);
     }
-
-    df_lazy
-        .select(
-            CANONICAL_TAGS_HEADER
-                .iter()
-                .map(|name| col(*name))
-                .collect::<Vec<_>>(),
+    df.lazy()
+        .filter(
+            col(READ_STATUS_COLUMN)
+                .neq(lit(READ_FAILED))
+                .fill_null(lit(true)),
         )
         .collect()
 }
