@@ -25,6 +25,7 @@ pub const READ_STATUS_COLUMN: &str = "read_status";
 pub const READ_ERROR_COLUMN: &str = "read_error";
 pub const READ_SUCCEEDED: &str = "succeeded";
 pub const READ_FAILED: &str = "failed";
+/// Full header in output order. Latitude and longitude are present only for GPS observations.
 pub const CANONICAL_TAGS_HEADER: &[&str] = &[
     PATH_COLUMN,
     FILENAME_COLUMN,
@@ -94,29 +95,21 @@ pub fn infer_media_type(path: &Path) -> anyhow::Result<&'static str> {
 }
 
 pub fn canonicalize_observe_tags_df(df: DataFrame) -> PolarsResult<DataFrame> {
-    let missing_columns = CANONICAL_TAGS_HEADER
+    let gps = df.get_column_index(LATITUDE_COLUMN).is_some();
+    let header = CANONICAL_TAGS_HEADER
         .iter()
-        .filter(|col| {
-            !df.get_column_names()
-                .iter()
-                .any(|name| name.as_str() == **col)
+        .copied()
+        .filter(|name| gps || !matches!(*name, LATITUDE_COLUMN | LONGITUDE_COLUMN));
+    let columns = header
+        .map(|name| {
+            if df.get_column_index(name).is_some() {
+                col(name)
+            } else {
+                lit("").alias(name)
+            }
         })
-        .map(|col| lit("").alias(*col))
         .collect::<Vec<_>>();
-
-    let mut df_lazy = df.lazy();
-    if !missing_columns.is_empty() {
-        df_lazy = df_lazy.with_columns(missing_columns);
-    }
-
-    df_lazy
-        .select(
-            CANONICAL_TAGS_HEADER
-                .iter()
-                .map(|name| col(*name))
-                .collect::<Vec<_>>(),
-        )
-        .collect()
+    df.lazy().select(columns).collect()
 }
 
 /// Legacy tables lack read_status. Only an explicit failure excludes a row.

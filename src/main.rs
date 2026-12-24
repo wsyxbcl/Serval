@@ -8,9 +8,9 @@ mod utils;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tags::{
-    BackupMode, CaptureOptions, CaptureTarget, ExtractOptions, MeasureFrom, WriteField,
-    extract_resources, get_classifications, get_labels, get_temporal_independence, init_xmp,
-    set_labels, update_datetime, update_tags, write_taglist, write_tags,
+    BackupMode, CaptureOptions, CaptureTarget, ExtractOptions, MeasureFrom, ObserveOptions,
+    WriteField, extract_resources, get_classifications, get_labels, get_temporal_independence,
+    init_xmp, set_labels, update_datetime, update_tags, write_taglist, write_tags,
 };
 use transfer::OnConflict;
 use utils::{
@@ -122,6 +122,7 @@ fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Observe {
             media_dir,
             files_from,
+            gps,
             output,
             xmp,
             video,
@@ -154,28 +155,18 @@ fn run(command: Commands) -> anyhow::Result<()> {
                     .to_path_buf(),
             };
             let species = (!id_species.is_empty()).then_some(id_species);
-            if let Some(csv) = files_from {
-                tags::get_classifications_with_list(
-                    media_dir,
-                    output,
-                    resource_type,
+            get_classifications(
+                media_dir,
+                output,
+                resource_type,
+                ObserveOptions {
                     debug,
-                    false,
+                    gps,
                     deployment_level,
-                    species,
-                    Some((&csv, media_filter)),
-                )?;
-            } else {
-                get_classifications(
-                    media_dir,
-                    output,
-                    resource_type,
-                    debug,
-                    false,
-                    deployment_level,
-                    species,
-                )?;
-            }
+                    id_species: species,
+                },
+                files_from.as_deref().map(|csv| (csv, media_filter)),
+            )?;
         }
         Commands::Rename {
             project_dir,
@@ -401,6 +392,9 @@ enum Commands {
             default_value = "./serval_output/serval_observe"
         )]
         output: PathBuf,
+        /// Read GPS coordinates from the selected source (embedded media, or sidecars with -x)
+        #[arg(long)]
+        gps: bool,
         /// Read from XMP files
         #[arg(short, long)]
         xmp: bool,
@@ -583,9 +577,9 @@ enum XmpCommands {
         #[arg(long, value_enum, value_name = "ACTION")]
         on_existing: Option<OnConflict>,
     },
-    /// Initialize XMP files for media files, and write a table of every media
-    /// file's datetime and GPS (for review in Caracal, and as input for
-    /// `xmp update --datetime`). Existing XMP files are not changed.
+    /// Initialize missing sidecars with GPS from the original media, including supported camera comments.
+    /// Write a datetime and GPS table for Caracal and `xmp update --datetime`.
+    /// Existing sidecars are left intact; table coordinates always describe the media.
     Init {
         source_dir: PathBuf,
         /// Output directory for the table
