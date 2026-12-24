@@ -1545,6 +1545,7 @@ dependencies = [
  "rustyline",
  "serde",
  "serde_json",
+ "serval-core",
  "tempfile",
  "walkdir",
  "xmp_toolkit",

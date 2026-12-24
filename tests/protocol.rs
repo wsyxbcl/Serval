@@ -127,6 +127,56 @@ fn runs_without_a_terminal_and_reports_decisions() {
 }
 
 #[test]
+fn capture_orders_events_by_group_and_preserves_tied_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // The rolling window used to number Fox before Alpaca despite the CSV sort.
+    fs::write(
+        dir.join("tags.csv"),
+        "path,datetime,species,individual\n\
+         data/D/z.jpg,2026-01-01 10:00:00,Fox,\n\
+         data/D/a.jpg,2026-01-01 10:00:00,Fox,\n\
+         data/D/a.jpg,2026-01-01 10:00:00,Alpaca,\n\
+         data/D/b.jpg,2026-01-01 10:00:00,Blank,\n",
+    )
+    .unwrap();
+    for (method, suffix) in [("last-record", "LR"), ("last-independent", "LIR")] {
+        let run = |extra: &[&str]| {
+            let mut args = vec!["capture", "tags.csv", "--measure-from", method];
+            args.extend_from_slice(&["--deployment-level", "1"]);
+            args.extend_from_slice(extra);
+            let out = serval(&args, dir);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let read = |table: &str| {
+            fs::read_to_string(dir.join(format!("out/{table}_species_30m_{suffix}.csv"))).unwrap()
+        };
+        run(&["--event", "-o", "out"]);
+        let events = read("events");
+        assert_eq!(
+            events.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "data/D/a.jpg,D,2026-01-01 10:00:00,Alpaca,1",
+                "data/D/b.jpg,D,2026-01-01 10:00:00,Blank,",
+                "data/D/z.jpg,D,2026-01-01 10:00:00,Fox,2",
+                "data/D/a.jpg,D,2026-01-01 10:00:00,Fox,2",
+            ]
+        );
+        let first = read("temporal-independence");
+        assert!(first.lines().last().unwrap().starts_with("data/D/z.jpg,"));
+        run(&["-o", "counts"]);
+        let counts = dir.join(format!(
+            "counts/temporal-independence_species_30m_{suffix}.csv"
+        ));
+        assert_eq!(fs::read_to_string(counts).unwrap(), first);
+    }
+}
+
+#[test]
 fn set_leaves_files_that_changed_since_shown_untouched() {
     let tmp = tempfile::tempdir().unwrap();
     let xmp = tmp.path().join("a.jpg.xmp");

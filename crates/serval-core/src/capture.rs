@@ -31,6 +31,7 @@ pub struct CaptureResult {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CaptureError {
     NonPositiveGap,
+    UnsortedInput,
     TooManyEvents,
 }
 
@@ -38,6 +39,7 @@ impl std::fmt::Display for CaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NonPositiveGap => "capture interval must be positive",
+            Self::UnsortedInput => "observations must be sorted by group and time",
             Self::TooManyEvents => "capture event IDs exceed the u32 range",
         })
     }
@@ -96,37 +98,68 @@ impl CaptureIndex {
         min_gap_ms: i64,
         measure_from: MeasureFrom,
     ) -> Result<CaptureResult, CaptureError> {
-        if min_gap_ms <= 0 {
-            return Err(CaptureError::NonPositiveGap);
-        }
-
-        let mut event_by_row = vec![None; self.row_count];
-        let mut first_rows = Vec::new();
-        let mut event_id = 0_u32;
-
-        for group in self.ordered.chunk_by(|(a, _), (b, _)| {
-            a.deployment_key == b.deployment_key && a.target_key == b.target_key
-        }) {
-            let mut reference_ms = None;
-            for &(row, index) in group {
-                let independent =
-                    reference_ms.is_none_or(|time| row.time_ms.abs_diff(time) >= min_gap_ms as u64);
-                if independent {
-                    event_id = event_id.checked_add(1).ok_or(CaptureError::TooManyEvents)?;
-                    first_rows.push(index);
-                }
-                if independent || measure_from == MeasureFrom::LastRecord {
-                    reference_ms = Some(row.time_ms);
-                }
-                event_by_row[index] = Some(event_id);
-            }
-        }
-
-        Ok(CaptureResult {
-            event_by_row,
-            first_rows,
-        })
+        let rows = self
+            .ordered
+            .iter()
+            .map(|(row, index)| (*index, (row.deployment_key, row.target_key), row.time_ms));
+        assign_indexed(rows, self.row_count, min_gap_ms, measure_from)
     }
+}
+
+/// Scan an already sorted table without allocating another index. Each valid
+/// row supplies its group key and timestamp. The timestamp and gap must use
+/// the same units, so callers can retain the native precision of a time column.
+/// Excluded rows keep their positions and do not advance the clock.
+pub fn assign_sorted<K: Ord>(
+    rows: impl ExactSizeIterator<Item = Option<(K, i64)>>,
+    min_gap_ticks: i64,
+    measure_from: MeasureFrom,
+) -> Result<CaptureResult, CaptureError> {
+    let row_count = rows.len();
+    let valid = rows
+        .enumerate()
+        .filter_map(|(index, row)| row.map(|(group, time)| (index, group, time)));
+    assign_indexed(valid, row_count, min_gap_ticks, measure_from)
+}
+
+fn assign_indexed<K: Ord>(
+    rows: impl Iterator<Item = (usize, K, i64)>,
+    row_count: usize,
+    min_gap_ticks: i64,
+    measure_from: MeasureFrom,
+) -> Result<CaptureResult, CaptureError> {
+    if min_gap_ticks <= 0 {
+        return Err(CaptureError::NonPositiveGap);
+    }
+
+    let mut event_by_row = vec![None; row_count];
+    let mut first_rows = Vec::new();
+    let mut event_id = 0_u32;
+    let mut previous = None;
+    let mut reference = 0;
+    for (index, group, time) in rows {
+        let new_group = match &previous {
+            None => true,
+            Some((key, last_time)) if (&group, time) < (key, *last_time) => {
+                return Err(CaptureError::UnsortedInput);
+            }
+            Some((key, _)) => group != *key,
+        };
+        let independent = new_group || time.abs_diff(reference) >= min_gap_ticks as u64;
+        if independent {
+            event_id = event_id.checked_add(1).ok_or(CaptureError::TooManyEvents)?;
+            first_rows.push(index);
+        }
+        if independent || measure_from == MeasureFrom::LastRecord {
+            reference = time;
+        }
+        event_by_row[index] = Some(event_id);
+        previous = Some((group, time));
+    }
+    Ok(CaptureResult {
+        event_by_row,
+        first_rows,
+    })
 }
 
 #[cfg(test)]
