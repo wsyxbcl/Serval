@@ -152,9 +152,18 @@ impl std::error::Error for NeedsDecision {}
 
 /// Report a warning: printed for people, a `warning` event for programs. Always logged.
 pub fn warning(message: &str) {
+    warning_with_details(message, Value::Null);
+}
+
+/// Keep the warning text readable for existing clients while exposing diagnostics.
+pub fn warning_with_details(message: &str, details: Value) {
     log_line(&format!("Warning: {message}"));
     if json() {
-        event(json!({"serval": "warning", "message": message}));
+        let mut value = json!({"serval": "warning", "message": message});
+        if !details.is_null() {
+            value["details"] = details;
+        }
+        event(value);
     } else {
         eprintln!("Warning: {message}");
     }

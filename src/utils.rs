@@ -1219,52 +1219,20 @@ fn normalize_path_separators(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-// Guess which path level is the deployment, top-down: skip the levels shared by
-// all paths (the common prefix), then based on assumption that:
-// the first diverging level is usually the collection or the deployment,
-// and #deployments is usually larger than #collections.
+/// Convenience API for callers that only need the suggested level.
+#[allow(dead_code)] // The binary uses the full preview.
 pub fn detect_deployment_path_index<I, S>(paths: I) -> Option<i32>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut level_names: Vec<HashSet<String>> = Vec::new();
-    let mut depth = None;
-    for path in paths {
-        let normalized = normalize_path_separators(path.as_ref());
-        let components: Vec<&str> = normalized.split('/').collect();
-        // Same exclusions as get_path_levels: root/prefix and file name.
-        if components.len() < 3 {
-            return None;
-        }
-        match depth {
-            None => {
-                depth = Some(components.len());
-                level_names = vec![HashSet::new(); components.len() - 2];
-            }
-            // Mixed depths make a single global index ill-defined; let the user decide.
-            Some(depth) if depth != components.len() => return None,
-            Some(_) => {}
-        }
-        for (level, name) in components[1..components.len() - 1].iter().enumerate() {
-            if !level_names[level].contains(*name) {
-                level_names[level].insert((*name).to_string());
-            }
-        }
-    }
-    // All levels shared by every path (e.g. a single deployment): nothing to infer.
-    let diverge_level = level_names.iter().position(|names| names.len() > 1)?;
-    let deploy_level = if diverge_level + 1 < level_names.len()
-        && level_names[diverge_level + 1].len() > level_names[diverge_level].len()
-    {
-        diverge_level + 1
-    } else {
-        diverge_level
-    };
-    // +1 converts back to the split index (level_names[0] is split component 1).
-    (deploy_level + 1).try_into().ok()
+    serval_core::deployment::analyze(paths)
+        .suggested?
+        .try_into()
+        .ok()
 }
 
+/// Extract the short name when a level has no collisions.
 pub fn deployment_from_path_expr(path_expr: Expr, deploy_path_index: i32) -> Expr {
     path_expr
         .str()
