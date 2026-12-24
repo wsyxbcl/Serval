@@ -4,6 +4,41 @@
 //! exclude. Both methods number events in (deployment key, target key, time)
 //! order. The legacy CLI rolling window can visit groups in a different order.
 
+/// Default classification of a species or individual before any user override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetStatus {
+    Missing,
+    /// The case-sensitive prefix that matched the original label.
+    Excluded(&'static str),
+    Eligible,
+}
+
+impl TargetStatus {
+    /// An override can include quality tags. Missing targets never form a group.
+    pub fn is_eligible(self, include_excluded: bool) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Excluded(_) => include_excluded,
+            Self::Eligible => true,
+        }
+    }
+}
+
+/// Ignore whitespace only when checking for a missing target. Preserve the
+/// original spelling and leading spaces for prefix matching and grouping.
+pub fn classify_target(target: Option<&str>) -> TargetStatus {
+    const PREFIXES: [&str; 5] = ["Blank", "Useless data", "Unidentified", "Unknown", "Blur"];
+    let Some(target) = target.filter(|value| !value.trim().is_empty()) else {
+        return TargetStatus::Missing;
+    };
+    for prefix in PREFIXES {
+        if target.starts_with(prefix) {
+            return TargetStatus::Excluded(prefix);
+        }
+    }
+    TargetStatus::Eligible
+}
+
 /// Assign each distinct deployment and target a key in the desired sort order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureRow {
@@ -167,6 +202,27 @@ fn assign_indexed<K: Ord>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_status_reports_the_original_case_sensitive_prefix() {
+        for value in [None, Some(""), Some(" \t\u{3000}")] {
+            assert_eq!(classify_target(value), TargetStatus::Missing);
+        }
+        for prefix in ["Blank", "Useless data", "Unidentified", "Unknown", "Blur"] {
+            let label = format!("{prefix} detail");
+            assert_eq!(
+                classify_target(Some(&label)),
+                TargetStatus::Excluded(prefix)
+            );
+        }
+        assert_eq!(
+            classify_target(Some("Blanket")),
+            TargetStatus::Excluded("Blank")
+        );
+        for label in ["blank", " Blank", "Fox"] {
+            assert_eq!(classify_target(Some(label)), TargetStatus::Eligible);
+        }
+    }
 
     #[test]
     fn assigns_each_observation_and_keeps_the_first_row_at_a_tie() {

@@ -46,9 +46,6 @@ const LR_HIERARCHICAL_SUBJECT: &str = "hierarchicalSubject";
 const DIGIKAM_NS: &str = "http://www.digikam.org/ns/1.0/";
 const DIGIKAM_TAGSLIST: &str = "TagsList";
 
-// Default species/tags to exclude from temporal independence analysis
-const DEFAULT_EXCLUDE_TAGS: &[&str] = &["Blank", "Useless data", "Unidentified", "Unknown", "Blur"];
-
 struct NumericFilteringHandler;
 impl ConditionalEventHandler for NumericFilteringHandler {
     fn handle(&self, evt: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
@@ -2065,16 +2062,16 @@ pub fn get_temporal_independence(
 
     // Excluded observations stay in the events table with a null ID. For
     // counts alone they can be discarded before sorting.
-    let mut eligible = col(id_column)
+    let targets: BooleanChunked = df_deployment
+        .column(target.col_name())?
+        .str()?
+        .iter()
+        .map(|value| capture::classify_target(value).is_eligible(no_exclude))
+        .collect();
+    let eligible = col(id_column)
         .is_not_null()
         .and(col("deployment").is_not_null())
-        .and(col(target.col_name()).is_not_null());
-    if !no_exclude {
-        eligible = eligible.and(col(target.col_name()).neq(lit("")));
-        for prefix in DEFAULT_EXCLUDE_TAGS {
-            eligible = eligible.and(col(target.col_name()).str().starts_with(lit(*prefix)).not());
-        }
-    }
+        .and(targets.into_series().lit());
     let sort_keys = ["deployment", target.col_name(), DATETIME_COLUMN];
     let mut selected = df_deployment.lazy().with_column(eligible.alias("eligible"));
     if !event {

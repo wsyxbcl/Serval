@@ -447,7 +447,8 @@ enum Commands {
         /// Create event ID
         #[arg(long)]
         event: bool,
-        /// Do not exclude default tags (Blank, Useless data, Unidentified, Unknown, Blur) from temporal independence analysis
+        /// Include default quality tags (Blank, Useless data, Unidentified, Unknown, Blur).
+        /// Missing, empty and whitespace-only targets are always excluded.
         #[arg(long)]
         no_exclude: bool,
         /// Use observation table from camtrap-dp data package
