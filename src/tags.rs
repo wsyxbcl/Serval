@@ -1,6 +1,6 @@
 use crate::protocol::{EditLabels, FileEdit, FileState, Labels, Outcome};
 use crate::schema::{
-    DATETIME_COLUMN, DEPLOYMENT_ID_COLUMN, FILENAME_COLUMN, LATITUDE_COLUMN,
+    DATETIME_COLUMN, DEPLOYMENT_ID_COLUMN, EVENT_ID_COLUMN, FILENAME_COLUMN, LATITUDE_COLUMN,
     LEGACY_DATETIME_COLUMN, LONGITUDE_COLUMN, MEDIA_TYPE_COLUMN, PATH_COLUMN, RATING_COLUMN,
     READ_ERROR_COLUMN, READ_FAILED, READ_STATUS_COLUMN, READ_SUCCEEDED, SUBJECTS_COLUMN,
     TIME_MODIFIED_COLUMN, XMP_UPDATE_COLUMN, XMP_UPDATE_DATETIME_COLUMN,
@@ -25,6 +25,7 @@ use rustyline::{
     Highlighter, Hinter, KeyCode, KeyEvent, Modifiers, RepeatCount, Result,
     validate::{ValidationContext, ValidationResult, Validator},
 };
+use serval_core::capture;
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -46,14 +47,7 @@ const DIGIKAM_NS: &str = "http://www.digikam.org/ns/1.0/";
 const DIGIKAM_TAGSLIST: &str = "TagsList";
 
 // Default species/tags to exclude from temporal independence analysis
-const DEFAULT_EXCLUDE_TAGS: &[&str] = &[
-    "",
-    "Blank",
-    "Useless data",
-    "Unidentified",
-    "Unknown",
-    "Blur",
-];
+const DEFAULT_EXCLUDE_TAGS: &[&str] = &["Blank", "Useless data", "Unidentified", "Unknown", "Blur"];
 
 struct NumericFilteringHandler;
 impl ConditionalEventHandler for NumericFilteringHandler {
@@ -1626,6 +1620,40 @@ pub struct CaptureOptions {
     pub deployment_level: Option<i32>,
 }
 
+/// Borrow the sorted columns directly so capture does not need a second
+/// copy of the table or a dictionary of integer deployment and target keys.
+fn capture_events(
+    observations: &DataFrame,
+    target: &str,
+    eligible: &BooleanChunked,
+    gap_minutes: i32,
+    measure_from: MeasureFrom,
+) -> anyhow::Result<capture::CaptureResult> {
+    let times = observations.column(DATETIME_COLUMN)?.datetime()?;
+    let ticks_per_minute = match times.time_unit() {
+        TimeUnit::Milliseconds => 60_000,
+        TimeUnit::Microseconds => 60_000_000,
+        TimeUnit::Nanoseconds => 60_000_000_000,
+    };
+    let gap = i64::from(gap_minutes)
+        .checked_mul(ticks_per_minute)
+        .context("Capture interval exceeds the timestamp range")?;
+    let method = match measure_from {
+        MeasureFrom::LastRecord => capture::MeasureFrom::LastRecord,
+        MeasureFrom::LastIndependent => capture::MeasureFrom::LastIndependent,
+    };
+    let rows = izip!(
+        eligible.iter(),
+        observations.column("deployment")?.str()?.iter(),
+        observations.column(target)?.str()?.iter(),
+        times.physical().iter()
+    )
+    .map(|(eligible, deployment, target, time)| {
+        eligible?.then_some(((deployment?, target?), time?))
+    });
+    Ok(capture::assign_sorted(rows, gap, method)?)
+}
+
 pub fn get_temporal_independence(
     csv_path: PathBuf,
     output_dir: PathBuf,
@@ -1773,10 +1801,6 @@ pub fn get_temporal_independence(
         }
         None => MeasureFrom::LastRecord,
     };
-    let delta_time_compared_to = match measure_from {
-        MeasureFrom::LastIndependent => "LastIndependentRecord",
-        MeasureFrom::LastRecord => "LastRecord",
-    };
     let by = match by {
         Some(by) => by,
         None if ask => {
@@ -1818,21 +1842,13 @@ pub fn get_temporal_independence(
         )?)
     };
 
-    let mut exclude_expr = lit(false);
-    for tag in DEFAULT_EXCLUDE_TAGS {
-        let tag_expr = if tag.is_empty() {
-            col(target.col_name()).eq(lit(""))
-        } else {
-            col(target.col_name()).str().starts_with(lit(*tag))
-        };
-        exclude_expr = exclude_expr.or(tag_expr);
-    }
-
-    // Data processing
-    let id_col_name = if camtrap_dp { "observationID" } else { "path" };
+    let id_column = if camtrap_dp {
+        "observationID"
+    } else {
+        PATH_COLUMN
+    };
     let df_deployment = if camtrap_dp {
-        let path_col = "observationID";
-        if df.column(path_col).is_err() {
+        if df.column(id_column).is_err() {
             return Err(anyhow::anyhow!(
                 "Missing observationID column in camtrap-dp input."
             ));
@@ -1859,20 +1875,18 @@ pub fn get_temporal_independence(
                 },
                 lit("raise"),
             )
-            .alias("time");
+            .alias(DATETIME_COLUMN);
         let df_deployment = df
-            .clone()
             .lazy()
             .select([
-                col(path_col).alias(id_col_name),
+                col(id_column),
                 col(DEPLOYMENT_ID_COLUMN).alias("deployment"),
                 time_expr,
                 col(target_col).alias(target.col_name()),
             ])
             .collect()?;
-        // eventStart nulls were rejected on read, so any null here is a parse failure
-        // that drop_nulls would otherwise silently discard.
-        let num_unparsed = df_deployment.column("time")?.null_count();
+        // Nulls were rejected on read, so any remaining null is a parse failure.
+        let num_unparsed = df_deployment.column(DATETIME_COLUMN)?.null_count();
         if num_unparsed > 0 {
             return Err(anyhow::anyhow!(
                 "{num_unparsed} eventStart value(s) could not be parsed: expected ISO-8601 like 2023-12-08T10:47:39+0800."
@@ -1882,190 +1896,83 @@ pub fn get_temporal_independence(
     } else {
         let deploy_path_index = deploy_path_index
             .ok_or_else(|| anyhow::anyhow!("Missing deployment path index selection"))?;
-        df.clone()
-            .lazy()
+        df.lazy()
             .select([
-                col(PATH_COLUMN).alias(id_col_name),
+                col(PATH_COLUMN),
                 deployment_from_path_expr(col(PATH_COLUMN), deploy_path_index).alias("deployment"),
-                col(DATETIME_COLUMN).alias("time"),
+                col(DATETIME_COLUMN),
                 col(target.col_name()),
             ])
             .collect()?
     };
 
-    let df_cleaned = if no_exclude {
-        df_deployment
-            .clone()
-            .lazy()
-            .drop_nulls(None)
-            .unique_stable(
-                Some(cols(vec![
-                    "deployment".to_string(),
-                    "time".to_string(),
-                    target.col_name().to_string(),
-                ])),
-                UniqueKeepStrategy::First,
-            )
-            .collect()?
-    } else {
-        df_deployment
-            .clone()
-            .lazy()
-            .drop_nulls(None)
-            .filter(exclude_expr.not())
-            .unique_stable(
-                Some(cols(vec![
-                    "deployment".to_string(),
-                    "time".to_string(),
-                    target.col_name().to_string(),
-                ])),
-                UniqueKeepStrategy::First,
-            )
-            .collect()?
-    };
-
-    // The temporal pass relies on contiguous [deployment, target] groups and ascending time.
-    // Keep the sort stable so exact duplicate keys preserve input order deterministically.
-    let df_sorted = df_cleaned.sort(
-        ["deployment", target.col_name(), "time"],
+    // Excluded observations stay in the events table with a null ID. For
+    // counts alone they can be discarded before sorting.
+    let mut eligible = col(id_column)
+        .is_not_null()
+        .and(col("deployment").is_not_null())
+        .and(col(target.col_name()).is_not_null());
+    if !no_exclude {
+        eligible = eligible.and(col(target.col_name()).neq(lit("")));
+        for prefix in DEFAULT_EXCLUDE_TAGS {
+            eligible = eligible.and(col(target.col_name()).str().starts_with(lit(*prefix)).not());
+        }
+    }
+    let sort_keys = ["deployment", target.col_name(), DATETIME_COLUMN];
+    let mut selected = df_deployment.lazy().with_column(eligible.alias("eligible"));
+    if !event {
+        // Without per-row IDs, only the first observation at each instant is needed.
+        selected = selected
+            .filter(col("eligible"))
+            .unique_stable(Some(cols(sort_keys)), UniqueKeepStrategy::First);
+    }
+    let mut observations = selected.collect()?.sort(
+        sort_keys,
         SortMultipleOptions::default().with_maintain_order(true),
     )?;
-
-    let df_capture_independent;
-    if delta_time_compared_to == "LastRecord" {
-        df_capture_independent = df_sorted
-            .clone()
-            .lazy()
-            .rolling(
-                col("time"),
-                [col("deployment"), col(target.col_name())],
-                RollingGroupOptions {
-                    period: Duration::parse(format!("{min_delta_time}m").as_str()),
-                    offset: Duration::parse(format!("-{min_delta_time}m").as_str()),
-                    closed_window: ClosedWindow::Right,
-                    ..Default::default()
-                },
-            )
-            .agg([
-                col(target.col_name()).count().alias("count"),
-                col(id_col_name).last(),
-            ])
-            .filter(col("count").eq(lit(1)))
-            .select([
-                col(id_col_name),
-                col("deployment"),
-                col("time"),
-                col(target.col_name()),
-            ])
-            .collect()?;
-        println!("{df_capture_independent}");
-    } else {
-        if df_sorted.height() == 0 {
-            return Err(anyhow::anyhow!(
-                "No records remain after filtering empty/default tags."
-            ));
-        }
-        let time_col = df_sorted.column("time")?.datetime()?;
-        let target_col = df_sorted.column(target.col_name())?.str()?;
-        let deploy_col = df_sorted.column("deployment")?.str()?;
-        let ticks_per_minute: i64 = match time_col.time_unit() {
-            TimeUnit::Milliseconds => 60_000,
-            TimeUnit::Microseconds => 60_000_000,
-            TimeUnit::Nanoseconds => 60_000_000_000,
-        };
-        let min_delta_ticks = i64::from(min_delta_time) * ticks_per_minute;
-
-        // Get temporal independent records
-        let mut capture_independent = Vec::with_capacity(df_sorted.height());
-        let mut last_indep: Option<(i64, &str, &str)> = None;
-        for (time, species, deployment) in izip!(
-            time_col.physical().iter(),
-            target_col.iter(),
-            deploy_col.iter()
-        ) {
-            let (time, species, deployment) = (
-                time.ok_or_else(|| anyhow::anyhow!("Unexpected null time value"))?,
-                species.ok_or_else(|| anyhow::anyhow!("Unexpected null target tag"))?,
-                deployment.ok_or_else(|| anyhow::anyhow!("Unexpected null deployment"))?,
-            );
-            let independent = match last_indep {
-                Some((last_time, last_species, last_deployment)) => {
-                    species != last_species
-                        || deployment != last_deployment
-                        || time - last_time >= min_delta_ticks
-                }
-                None => true,
-            };
-            if independent {
-                last_indep = Some((time, species, deployment));
-            }
-            capture_independent.push(independent);
-        }
-
-        df_capture_independent = df_sorted
-            .lazy()
-            .filter(Series::new("independent".into(), capture_independent).lit())
-            .collect()?;
-        println!("{df_capture_independent}");
-    }
-
-    // Include parameters in the output filename, LIR: Last Independent Record, LR: Last Record
-    let output_suffix = format!(
-        "_{}_{}m_{}.csv",
-        target.to_string().to_lowercase(),
+    let eligible = observations.drop_in_place("eligible")?;
+    let result = capture_events(
+        &observations,
+        target.col_name(),
+        eligible.bool()?,
         min_delta_time,
-        if delta_time_compared_to == "LastIndependentRecord" {
-            "LIR"
-        } else {
-            "LR"
-        },
+        measure_from,
+    )?;
+    if result.first_rows.is_empty() && measure_from == MeasureFrom::LastIndependent {
+        anyhow::bail!("No records remain after filtering empty/default tags.");
+    }
+    let first_rows = IdxCa::from_iter_values(
+        "first_rows".into(),
+        result.first_rows.into_iter().map(|index| index as IdxSize),
+    );
+    let mut df_capture_independent = observations.take(&first_rows)?;
+    println!("{df_capture_independent}");
+
+    let method = match measure_from {
+        MeasureFrom::LastIndependent => "LIR",
+        MeasureFrom::LastRecord => "LR",
+    };
+    let output_suffix = format!(
+        "_{}_{min_delta_time}m_{method}.csv",
+        target.to_string().to_lowercase(),
     );
     fs::create_dir_all(output_dir.clone())?;
     let filename = format!("temporal-independence{output_suffix}");
     let mut file = std::fs::File::create(output_dir.join(filename.clone()))?;
-    // The time column is `datetime` in every table Serval writes, as in tags.csv (Caracal reads it by that name).
-    let mut df_written = df_capture_independent.clone();
-    df_written.rename("time", DATETIME_COLUMN.into())?;
     CsvWriter::new(&mut file)
         .include_bom(true)
         .with_datetime_format(Some("%Y-%m-%d %H:%M:%S".into()))
-        .finish(&mut df_written)?;
+        .finish(&mut df_capture_independent)?;
     crate::ui::output("csv", &output_dir.join(&filename), None);
 
     if event {
-        let df_events = df_capture_independent.with_row_index("event_id".into(), Some(1))?;
-        let by_columns = &[target.col_name(), "deployment"];
-        let df_raw_sorted = df_deployment.sort(
-            ["deployment", target.col_name(), "time"],
-            SortMultipleOptions::default().with_maintain_order(true),
-        )?;
-        let mut df_with_events = df_raw_sorted.join_asof_by(
-            &df_events,
-            "time",
-            "time",
-            by_columns,
-            by_columns,
-            AsofStrategy::Backward,
-            None,
-            true,
-            false, // Sortedness of columns cannot be checked when 'by' groups provided
-        )?;
-        df_with_events = df_with_events
-            .lazy()
-            .select([
-                col(id_col_name),
-                col("deployment"),
-                col("time").alias(DATETIME_COLUMN),
-                col(target.col_name()),
-                col("event_id"),
-            ])
-            .collect()?;
+        observations.with_column(Column::new(EVENT_ID_COLUMN.into(), result.event_by_row))?;
         let filename = format!("events{output_suffix}");
         let mut file = std::fs::File::create(output_dir.join(filename.clone()))?;
         CsvWriter::new(&mut file)
             .include_bom(true)
             .with_datetime_format(Some("%Y-%m-%d %H:%M:%S".into()))
-            .finish(&mut df_with_events.clone())?;
+            .finish(&mut observations)?;
         crate::ui::output("csv", &output_dir.join(&filename), None);
     }
 

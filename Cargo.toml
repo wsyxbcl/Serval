@@ -13,6 +13,7 @@ keywords = ["camtrap", "camera-trap"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+serval-core = { path = "crates/serval-core" }
 anyhow = "1.0.102"
 chrono = "0.4.44"
 clap = { version = "4.6.1", features = ["derive"] }
@@ -20,7 +21,7 @@ indicatif = "0.18.4"
 itertools = "0.15.0"
 pest = "2.8.6"
 pest_derive = "2.8.6"
-polars = { version = "0.55.2", default-features = false, features = ["csv", "lazy", "fmt", "strings", "dtype-struct", "is_in", "dynamic_group_by", "temporal", "timezones", "dtype-datetime", "asof_join"] }
+polars = { version = "0.55.2", default-features = false, features = ["csv", "lazy", "fmt", "strings", "dtype-struct", "is_in", "temporal", "timezones", "dtype-datetime"] }
 rayon = "1.12.0"
 roxmltree = "0.21.1"
 regex = "1.12.3"
@@ -47,3 +48,7 @@ path = "src/main.rs"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[workspace]
+members = ["crates/serval-core"]
+default-members = [".", "crates/serval-core"]
