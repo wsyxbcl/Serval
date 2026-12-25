@@ -257,6 +257,65 @@ fn runs_without_a_terminal_and_reports_decisions() {
 }
 
 #[test]
+fn capture_can_include_quality_tags_but_never_missing_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut csv = String::from("path,datetime,species\n");
+    for (name, target) in [
+        ("null", ""),
+        ("empty", "\"\""),
+        ("spaces", "   "),
+        ("quality", "Blank"),
+        ("lower", "blank"),
+        ("species", "Fox"),
+    ] {
+        csv.push_str(&format!("data/D/{name}.jpg,2026-01-01 10:00:00,{target}\n"));
+    }
+    fs::write(dir.join("tags.csv"), csv).unwrap();
+    for output in ["default", "all"] {
+        let mut args = vec![
+            "capture",
+            "tags.csv",
+            "--deployment-level",
+            "1",
+            "--event",
+            "-o",
+            output,
+        ];
+        if output == "all" {
+            args.push("--no-exclude");
+        }
+        let out = serval(&args, dir);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let read = |table: &str| {
+            fs::read_to_string(dir.join(output).join(format!("{table}_species_30m_LR.csv")))
+                .unwrap()
+        };
+        let events = read("events");
+        assert_eq!(events.lines().count(), 7);
+        let assigned: Vec<_> = events
+            .lines()
+            .skip(1)
+            .filter(|row| !row.ends_with(','))
+            .map(|row| row.split_once(',').unwrap().0)
+            .collect();
+        let mut expected = vec!["data/D/species.jpg", "data/D/lower.jpg"];
+        if output == "all" {
+            expected.insert(0, "data/D/quality.jpg");
+        }
+        assert_eq!(assigned, expected);
+        assert_eq!(
+            read("temporal-independence").lines().count(),
+            expected.len() + 1
+        );
+    }
+}
+
+#[test]
 fn capture_orders_events_by_group_and_preserves_tied_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
