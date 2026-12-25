@@ -2001,7 +2001,7 @@ pub fn get_temporal_independence(
     } else {
         PATH_COLUMN
     };
-    let df_deployment = if camtrap_dp {
+    let mut df_deployment = if camtrap_dp {
         if df.column(id_column).is_err() {
             return Err(anyhow::anyhow!(
                 "Missing observationID column in camtrap-dp input."
@@ -2068,12 +2068,12 @@ pub fn get_temporal_independence(
         .iter()
         .map(|value| capture::classify_target(value).is_eligible(no_exclude))
         .collect();
-    let eligible = col(id_column)
-        .is_not_null()
-        .and(col("deployment").is_not_null())
-        .and(targets.into_series().lit());
+    let eligible = df_deployment.column(id_column)?.is_not_null()
+        & df_deployment.column("deployment")?.is_not_null()
+        & targets;
+    df_deployment.with_column(eligible.with_name("eligible".into()).into_column())?;
     let sort_keys = ["deployment", target.col_name(), DATETIME_COLUMN];
-    let mut selected = df_deployment.lazy().with_column(eligible.alias("eligible"));
+    let mut selected = df_deployment.lazy();
     if !event {
         // Without per-row IDs, only the first observation at each instant is needed.
         selected = selected
