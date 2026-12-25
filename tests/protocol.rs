@@ -998,7 +998,7 @@ fn init_omits_placeholder_coordinates_from_new_sidecars() {
 fn capture_separates_repeated_directories_unless_deployment_ids_link_them() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let run = |output: &str, ids: [&str; 4]| {
+    let run = |output: &str, ids: [&str; 4], extra: &[&str]| {
         let mut csv = String::from("path,datetime,species,deployment,deploymentID\n");
         for (index, id) in ids.into_iter().enumerate() {
             let quarter = index / 2 + 1;
@@ -1009,18 +1009,17 @@ fn capture_separates_repeated_directories_unless_deployment_ids_link_them() {
             ));
         }
         fs::write(dir.join("tags.csv"), csv).unwrap();
-        let out = serval(
-            &[
-                "capture",
-                "tags.csv",
-                "--event",
-                "--progress",
-                "json",
-                "-o",
-                output,
-            ],
-            dir,
-        );
+        let mut args = vec![
+            "capture",
+            "tags.csv",
+            "--event",
+            "--progress",
+            "json",
+            "-o",
+            output,
+        ];
+        args.extend_from_slice(extra);
+        let out = serval(&args, dir);
         assert!(
             out.status.success(),
             "{}",
@@ -1038,7 +1037,7 @@ fn capture_separates_repeated_directories_unless_deployment_ids_link_them() {
         (events(&out), rows)
     };
 
-    let (log, rows) = run("inferred", [""; 4]);
+    let (log, rows) = run("inferred", [""; 4], &[]);
     assert_eq!(
         rows,
         [
@@ -1058,13 +1057,56 @@ fn capture_separates_repeated_directories_unless_deployment_ids_link_them() {
         serde_json::json!(["2025Q1/A001", "2025Q2/A001"])
     );
 
-    let (log, rows) = run("linked", ["001", "002", "001", "002"]);
+    let (log, rows) = run("linked", ["001", "002", "001", "002"], &[]);
     assert_eq!(rows, ["001=1", "001=1", "002=2", "002=2"]);
     assert!(log.iter().all(|e| e["serval"] != "warning"));
 
-    let (log, rows) = run("partial", ["001", "  ", "001", ""]);
-    assert!(log.iter().any(
-        |e| e["serval"] == "warning" && e["message"].as_str().unwrap().contains("deploymentID")
-    ));
+    let (log, rows) = run(
+        "partial",
+        ["001", "  ", "001", ""],
+        &["--deployment-level", "2"],
+    );
+    assert!(log.iter().any(|e| {
+        e["serval"] == "warning"
+            && e["message"]
+                .as_str()
+                .unwrap()
+                .contains("Ignoring --deployment-level 2")
+    }));
     assert_eq!(rows.iter().filter(|r| r.ends_with('=')).count(), 2);
+}
+
+#[test]
+fn capture_uses_the_selected_level_even_if_the_first_paths_are_too_shallow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("tags.csv"),
+        "path,datetime,species\n\
+        orphan.jpg,2026-01-01 10:00:00,Fox\n\
+        data/A001/b.jpg,2026-01-01 10:01:00,Fox\n\
+        data/Q1/A001/c.jpg,2026-01-01 10:02:00,Fox\n",
+    )
+    .unwrap();
+    let out = serval(
+        &[
+            "capture",
+            "tags.csv",
+            "--deployment-level",
+            "2",
+            "--event",
+            "-o",
+            "out",
+        ],
+        dir,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = fs::read_to_string(dir.join("out/events_species_30m_LR.csv")).unwrap();
+    assert!(csv.contains("orphan.jpg,,2026-01-01 10:00:00,Fox,\n"));
+    assert!(csv.contains("data/A001/b.jpg,,2026-01-01 10:01:00,Fox,\n"));
+    assert!(csv.contains("data/Q1/A001/c.jpg,A001,2026-01-01 10:02:00,Fox,1"));
 }

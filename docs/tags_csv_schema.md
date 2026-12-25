@@ -68,5 +68,9 @@ It keeps short names where unique and includes parent directories for repeated n
 An existing `deployment` label may have lost that context, so it is ignored on input.
 
 To link the same deployment across batches, supply a `deploymentID` column. A populated column
-takes precedence over `--deployment-level`. If some IDs are blank, Serval warns and leaves those
-rows without an event ID. An entirely blank column falls back to path inference.
+takes precedence over `--deployment-level` and Serval warns when both are supplied. Nonblank IDs
+are matched exactly, including surrounding whitespace. If some IDs are blank, Serval warns and
+leaves those rows without an event ID. An entirely blank column falls back to path inference.
+
+For paths of mixed depths, select a level explicitly. Rows without that directory level keep
+their original paths in the events table with blank deployment and event ID fields.

@@ -10,10 +10,9 @@ use crate::schema::{
 use crate::transfer::{Mode, OnConflict, Transfer, create_new_sibling, run_transfers};
 use crate::utils::{
     ExtractFilterType, ExtractUnit, ResourceType, SubdirType, TagType, WarningCollector,
-    XmpUpdateType, absolute_path, csv_projection_columns, deployment_from_path_expr,
-    filter_expr_to_polars, get_path_levels, has_same_field_and_conditions, ignore_timezone,
-    iso_datetime_to_csv_format, log_line, parse_advanced_filter, path_enumerate, pb_status,
-    reject_duplicate_csv_columns,
+    XmpUpdateType, absolute_path, csv_projection_columns, filter_expr_to_polars,
+    has_same_field_and_conditions, ignore_timezone, iso_datetime_to_csv_format, log_line,
+    parse_advanced_filter, path_enumerate, pb_status, reject_duplicate_csv_columns,
 };
 use anyhow::Context;
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, Timelike};
@@ -167,7 +166,6 @@ use coordinates::{Coordinates, coordinates};
 /// with the detected level as default, otherwise the detected level.
 fn choose_deployment_level(
     rl: &mut Editor<NumericSelectValidator, rustyline::history::DefaultHistory>,
-    path_sample: String,
     candidates: deployment::Candidates,
     level: Option<i32>,
 ) -> anyhow::Result<deployment::Level> {
@@ -181,7 +179,7 @@ fn choose_deployment_level(
     let selected = if let Some(level) = level {
         if !(1..=max).contains(&level) {
             return Err(anyhow::anyhow!(
-                "--deployment-level {level} is out of range: all input paths must have the selected level (1 to {max})"
+                "--deployment-level {level} is out of range: available levels are 1 to {max}"
             ));
         }
         level
@@ -192,8 +190,9 @@ fn choose_deployment_level(
             )
         })?
     } else {
-        println!("\nHere is a sample of the file path ({path_sample})");
-        for (entry, candidate) in get_path_levels(path_sample).iter().zip(&candidates.levels) {
+        println!("\nAvailable deployment levels with example directory names");
+        for candidate in &candidates.levels {
+            let entry = &candidate.example;
             let n = candidate.index;
             let hint = if Some(n) == candidates.suggested {
                 "  <- auto-detected"
@@ -266,22 +265,21 @@ fn warn_deployment_collisions(level: &deployment::Level) {
     );
 }
 
-fn deployment_expr(df: &DataFrame, level: &deployment::Level) -> anyhow::Result<Expr> {
-    if level.collisions.is_empty() {
-        return Ok(deployment_from_path_expr(
-            col(PATH_COLUMN),
-            level.index as i32,
+fn deployment_labels(df: &DataFrame, level: &deployment::Level) -> anyhow::Result<Column> {
+    let labels: StringChunked = df
+        .column(PATH_COLUMN)?
+        .str()?
+        .iter()
+        .map(|path| level.resolve(path?).map(|resolved| resolved.label))
+        .collect();
+    let missing = labels.null_count();
+    if missing > 0 {
+        crate::ui::warning(&format!(
+            "{missing} row(s) have no directory at deployment level {}. Their deployment will be blank.",
+            level.index
         ));
     }
-    let paths = df.column(PATH_COLUMN)?.str()?;
-    let labels: StringChunked = paths
-        .iter()
-        .map(|path| {
-            path.and_then(|path| level.resolve(path))
-                .map(|(_, label)| label)
-        })
-        .collect();
-    Ok(labels.into_series().lit())
+    Ok(labels.with_name("deployment".into()).into_column())
 }
 
 pub fn write_taglist(
@@ -872,7 +870,6 @@ pub fn get_classifications(
         );
         Some(choose_deployment_level(
             &mut rl,
-            file_paths[0].to_string_lossy().into_owned(),
             deployment::analyze(file_paths.iter().map(|p| p.to_string_lossy())),
             deployment_level,
         )?)
@@ -1094,14 +1091,12 @@ pub fn get_classifications(
     if debug_mode {
         println!("{df_split:?}");
         if let Some(level) = debug_level {
-            let deployment = deployment_expr(&df_raw, &level)?;
-            df_raw = df_raw
-                .lazy()
-                .with_columns([
-                    deployment.alias("deployment"),
-                    lit("").alias(XMP_UPDATE_DATETIME_COLUMN),
-                ])
-                .collect()?;
+            df_raw.with_column(deployment_labels(&df_raw, &level)?)?;
+            df_raw.with_column(Column::new_scalar(
+                XMP_UPDATE_DATETIME_COLUMN.into(),
+                Scalar::from(PlSmallStr::EMPTY),
+                df_raw.height(),
+            ))?;
         }
         println!("{df_raw}");
         let debug_csv_path = output_dir.join(format!("raw{output_suffix}"));
@@ -1870,28 +1865,28 @@ fn capture_events(
     Ok(capture::assign_sorted(rows, gap, method)?)
 }
 
-fn explicit_deployment_ids(df: &DataFrame) -> anyhow::Result<Option<Expr>> {
+fn explicit_deployment_ids(df: &DataFrame) -> anyhow::Result<Option<Column>> {
     if df.get_column_index(DEPLOYMENT_ID_COLUMN).is_none() {
         return Ok(None);
     }
+    // IDs are opaque. Check for whitespace-only cells without changing nonblank IDs.
     let ids = df.column(DEPLOYMENT_ID_COLUMN)?.str()?;
-    let blank = |id: &Option<&str>| id.is_none_or(|s| s.trim().is_empty());
-    let missing = ids.iter().filter(blank).count();
+    let populated = |id: &str| !id.trim().is_empty();
+    let missing = ids.iter().filter(|id| !id.is_some_and(populated)).count();
     if missing == ids.len() {
         return Ok(None);
     }
-    if missing == 0 {
-        return Ok(Some(col(DEPLOYMENT_ID_COLUMN)));
-    }
-    // Never mix inferred directory names with user-supplied identifiers.
-    crate::ui::warning(&format!(
-        "Skipping {missing} row(s) without deploymentID in a partially populated deploymentID column."
-    ));
-    let ids: StringChunked = ids
-        .iter()
-        .map(|id| if blank(&id) { None } else { id })
-        .collect();
-    Ok(Some(ids.into_series().lit()))
+    let ids = if missing == 0 {
+        ids.clone()
+    } else {
+        crate::ui::warning(&format!(
+            "Skipping {missing} row(s) without deploymentID in a partially populated deploymentID column."
+        ));
+        ids.iter()
+            .map(|id| id.filter(|value| populated(value)))
+            .collect()
+    };
+    Ok(Some(ids.with_name("deployment".into()).into_column()))
 }
 
 pub fn get_temporal_independence(
@@ -2062,6 +2057,18 @@ pub fn get_temporal_independence(
         CaptureTarget::Species => TagType::Species,
         CaptureTarget::Individual => TagType::Individual,
     };
+    let explicit_ids = if camtrap_dp {
+        None
+    } else {
+        explicit_deployment_ids(&df)?
+    };
+    if let Some(level) = deployment_level
+        && (camtrap_dp || explicit_ids.is_some())
+    {
+        crate::ui::warning(&format!(
+            "Ignoring --deployment-level {level} because deploymentID takes precedence over paths."
+        ));
+    }
     let id_column = if camtrap_dp {
         "observationID"
     } else {
@@ -2116,29 +2123,25 @@ pub fn get_temporal_independence(
     } else {
         // A legacy "deployment" label may already have lost its parent path.
         // Only an explicit deploymentID can identify a deployment across batches.
-        let deployment = if let Some(ids) = explicit_deployment_ids(&df)? {
+        let deployment = if let Some(ids) = explicit_ids {
             ids
         } else {
             let paths = df.column(PATH_COLUMN)?.str()?;
-            let sample = paths
-                .get(0)
-                .context("Missing path value in the first record")?;
             let level = choose_deployment_level(
                 &mut rl,
-                sample.to_owned(),
                 deployment::analyze(paths.iter().flatten()),
                 deployment_level,
             )?;
-            deployment_expr(&df, &level)?
+            deployment_labels(&df, &level)?
         };
-        df.lazy()
-            .select([
-                col(PATH_COLUMN),
-                deployment.alias("deployment"),
-                col(DATETIME_COLUMN),
-                col(target.col_name()),
-            ])
-            .collect()?
+        let mut df = df;
+        df.with_column(deployment)?;
+        df.select([
+            PATH_COLUMN,
+            "deployment",
+            DATETIME_COLUMN,
+            target.col_name(),
+        ])?
     };
 
     // Excluded observations stay in the events table with a null ID. For

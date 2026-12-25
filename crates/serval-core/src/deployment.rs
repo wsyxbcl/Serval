@@ -2,13 +2,13 @@
 //! identity includes its parents, even when its short name is unique.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const COLLISION_CODE: &str = "deployment_name_collision";
 
 #[derive(Debug)]
 pub struct Candidates {
-    /// One-based directory levels common to all paths, excluding the root and filename.
+    /// All available directory levels, numbered from one after the root or prefix.
     pub levels: Vec<Level>,
     pub suggested: Option<usize>,
 }
@@ -20,66 +20,82 @@ pub struct Level {
     pub name_count: usize,
     /// Short name to distinct directory labels, only for ambiguous names.
     pub collisions: BTreeMap<String, Vec<String>>,
-    directories: BTreeSet<String>,
+    labels: HashMap<String, String>,
     root_len: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Resolved<'a> {
+    /// Relative directory prefix through the selected level.
+    pub key: &'a str,
+    /// The short name when unique, otherwise the relative prefix.
+    pub label: &'a str,
+}
+
 impl Level {
-    fn new(index: usize, dirs: BTreeSet<String>) -> Self {
-        let first = dirs.first().unwrap();
-        let last = dirs.last().unwrap();
-        // Trim only whole components shared by all candidates. In particular
-        // 2025Q1 and 2025Q2 must not lose their shared "2025Q" prefix.
-        let root = first
+    fn new(index: usize, dirs: BTreeSet<String>) -> Option<Self> {
+        let first = dirs.first()?;
+        let last = dirs.last()?;
+        // Trim whole common components only. Keep both 2025Q1 and 2025Q2 intact.
+        let root_len = first
             .match_indices('/')
             .take_while(|(i, _)| last.starts_with(&first[..=*i]))
             .last()
             .map_or(0, |(i, _)| i + 1);
-        let mut names = BTreeMap::<&str, Vec<&str>>::new();
+        let example = short_name(first).to_owned();
+        let mut collisions = BTreeMap::<String, Vec<String>>::new();
         for dir in &dirs {
-            names.entry(short_name(dir)).or_default().push(&dir[root..]);
+            collisions
+                .entry(short_name(dir).to_owned())
+                .or_default()
+                .push(dir[root_len..].to_owned());
         }
-        let name_count = names.len();
-        let collisions: BTreeMap<_, _> = names
+        let name_count = collisions.len();
+        collisions.retain(|_, paths| paths.len() > 1);
+        let labels = dirs
             .into_iter()
-            .filter(|(_, paths)| paths.len() > 1)
-            .map(|(name, paths)| {
-                (
-                    name.to_owned(),
-                    paths.into_iter().map(str::to_owned).collect(),
-                )
+            .map(|dir| {
+                let name = short_name(&dir);
+                let label = if collisions.contains_key(name) {
+                    &dir[root_len..]
+                } else {
+                    name
+                }
+                .to_owned();
+                (dir, label)
             })
             .collect();
-        let example = short_name(first).to_owned();
-        Self {
+        Some(Self {
             index,
             example,
             name_count,
             collisions,
-            directories: dirs,
-            root_len: root,
-        }
+            labels,
+            root_len,
+        })
     }
 
     pub fn directory_count(&self) -> usize {
-        self.directories.len()
+        self.labels.len()
     }
 
-    /// Return (relative directory key, display label). The label is the short
-    /// name unless it repeats. Both are unique within the analyzed table.
-    pub fn resolve(&self, path: &str) -> Option<(&str, &str)> {
-        let path = normalize(path);
-        let (end, _) = path.match_indices('/').nth(self.index)?;
-        let directory = self.directories.get(&path[..end])?;
-        let key = &directory[self.root_len..];
-        let name = short_name(directory);
-        let label = if self.collisions.contains_key(name) {
-            key
-        } else {
-            name
-        };
-        Some((key, label))
+    /// A path without this directory level has no deployment.
+    pub fn resolve(&self, path: &str) -> Option<Resolved<'_>> {
+        let prefix = directory_prefixes(path).nth(self.index - 1)?;
+        let (dir, label) = self.labels.get_key_value(normalize(prefix).as_ref())?;
+        Some(Resolved {
+            key: &dir[self.root_len..],
+            label,
+        })
     }
+}
+
+// Each separator ends a directory prefix. Skip the root or drive/collection
+// prefix, and never include the filename, even on a shorter row.
+fn directory_prefixes(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices(['/', '\\'])
+        .skip(1)
+        .map(|(end, _)| &path[..end])
 }
 
 fn normalize(path: &str) -> Cow<'_, str> {
@@ -104,8 +120,30 @@ fn camera_folder(name: &str) -> bool {
             && bytes[3..].eq_ignore_ascii_case(b"MEDIA"))
 }
 
-/// Level 1 in both `data/D1/a.jpg` and `C:\D1\a.jpg` is D1. Infer a
-/// level only for uniform depths. Mixed depths can still be selected manually.
+// The first split may be a collection. Prefer its child when there are
+// more directories there, including repeated camera names across batches.
+fn suggest_level(levels: &[Level]) -> Option<usize> {
+    let mut splits = levels
+        .iter()
+        .take_while(|level| {
+            !level
+                .labels
+                .keys()
+                .all(|dir| camera_folder(short_name(dir)))
+        })
+        .skip_while(|level| level.directory_count() == 1);
+    let first = splits.next()?;
+    if let Some(next) = splits.next()
+        && next.name_count > 1
+        && next.directory_count() > first.directory_count()
+    {
+        return Some(next.index);
+    }
+    Some(first.index)
+}
+
+/// Level 1 in both 'data/D1/a.jpg' and 'C:\D1\a.jpg' is D1. Mixed depths
+/// require manual selection, but every available level remains selectable.
 pub fn analyze<I, S>(paths: I) -> Candidates
 where
     I: IntoIterator<Item = S>,
@@ -116,52 +154,29 @@ where
     let mut min_depth = usize::MAX;
     for path in paths {
         let path = normalize(path.as_ref());
-        let Some((parent, _)) = path.rsplit_once('/') else {
-            min_depth = 0;
-            break;
-        };
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
         if seen.contains(parent) {
             continue;
         }
         seen.insert(parent.to_owned());
         let mut depth = 0;
-        for (end, _) in path.match_indices('/').skip(1) {
+        for prefix in directory_prefixes(&path) {
             if depth == directories.len() {
                 directories.push(BTreeSet::new());
             }
-            directories[depth].insert(path[..end].to_owned());
+            directories[depth].insert(prefix.to_owned());
             depth += 1;
         }
         min_depth = min_depth.min(depth);
     }
 
-    let uniform = min_depth == directories.len();
-    let mut levels = Vec::new();
-    let mut camera_level = None;
-    for (offset, dirs) in directories.into_iter().take(min_depth).enumerate() {
-        let index = offset + 1;
-        if dirs.iter().all(|dir| camera_folder(short_name(dir))) {
-            camera_level.get_or_insert(index);
-        }
-        levels.push(Level::new(index, dirs));
-    }
-
-    // The first split may be a collection. Prefer its child when there are
-    // more directories there, including repeated camera names across batches.
-    let candidates = &levels[..camera_level.map_or(levels.len(), |i| i - 1)];
-    let suggested = if uniform {
-        let mut splits = candidates
-            .iter()
-            .skip_while(|level| level.directory_count() == 1);
-        splits.next().map(|first| {
-            if let Some(next) = splits.next()
-                && next.name_count > 1
-                && next.directory_count() > first.directory_count()
-            {
-                return next.index;
-            }
-            first.index
-        })
+    let levels: Vec<_> = directories
+        .into_iter()
+        .enumerate()
+        .filter_map(|(offset, dirs)| Level::new(offset + 1, dirs))
+        .collect();
+    let suggested = if min_depth == levels.len() {
+        suggest_level(&levels)
     } else {
         None
     };
@@ -186,10 +201,19 @@ mod tests {
         assert_eq!((level.directory_count(), level.name_count), (3, 2));
         assert_eq!(level.collisions["A001"], ["2025Q1/A001", "2025Q2/A001"]);
         assert_eq!(level.resolve(paths[0]), level.resolve(paths[1]));
-        assert_eq!(level.resolve(paths[2]), Some(("2025Q1/A002", "A002")));
+        assert_eq!(
+            level.resolve(paths[2]),
+            Some(Resolved {
+                key: "2025Q1/A002",
+                label: "A002"
+            })
+        );
         assert_eq!(
             level.resolve(paths[3]),
-            Some(("2025Q2/A001", "2025Q2/A001"))
+            Some(Resolved {
+                key: "2025Q2/A001",
+                label: "2025Q2/A001"
+            })
         );
     }
 
@@ -204,5 +228,27 @@ mod tests {
         assert_eq!(preview.suggested, Some(1));
         let level = &preview.levels[0];
         assert_eq!(level.resolve(paths[0]), level.resolve(paths[1]));
+    }
+
+    #[test]
+    fn suggestions_require_consistent_depth_and_a_split() {
+        assert_eq!(
+            analyze(["data/D1/a.jpg", "data/D2/b.jpg"]).suggested,
+            Some(1)
+        );
+        assert_eq!(
+            analyze([r"data\Q1\D1\a.jpg", r"data\Q1\D2\b.jpg"]).suggested,
+            Some(2)
+        );
+        assert_eq!(
+            analyze(["data/Q1/D1/a.jpg", "data/Q1/D1/b.jpg"]).suggested,
+            None
+        );
+        assert_eq!(
+            analyze(["data/D1/a.jpg", "data/D2/DCIM/b.jpg"]).suggested,
+            None
+        );
+        assert!(analyze(["D1/a.jpg"]).levels.is_empty());
+        assert!(analyze(Vec::<String>::new()).levels.is_empty());
     }
 }

@@ -1200,49 +1200,6 @@ pub fn remove_xmp_files(source_dir: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn get_path_levels(path: String) -> Vec<String> {
-    // Plain string splitting instead of Path::components for performance.
-    // The first component (root/prefix) and the last one (file name) are not
-    // selectable as deployment levels.
-    let normalized_path = normalize_path_separators(&path);
-    let levels: Vec<String> = normalized_path
-        .split('/')
-        .map(|comp| comp.to_string())
-        .collect();
-    if levels.len() < 2 {
-        return Vec::new();
-    }
-    levels[1..levels.len() - 1].to_vec()
-}
-
-fn normalize_path_separators(path: &str) -> String {
-    path.replace('\\', "/")
-}
-
-/// Convenience API for callers that only need the suggested level.
-#[allow(dead_code)] // The binary uses the full preview.
-pub fn detect_deployment_path_index<I, S>(paths: I) -> Option<i32>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    serval_core::deployment::analyze(paths)
-        .suggested?
-        .try_into()
-        .ok()
-}
-
-/// Extract the short name when a level has no collisions.
-pub fn deployment_from_path_expr(path_expr: Expr, deploy_path_index: i32) -> Expr {
-    path_expr
-        .str()
-        .replace_all(lit("\\"), lit("/"), true)
-        .str()
-        .split(lit("/"))
-        .list()
-        .get(lit(deploy_path_index), false)
-}
-
 pub fn ignore_timezone(time: String) -> anyhow::Result<String> {
     let time = time.trim_end_matches('Z');
     // Offsets (+HH:MM / -HH:MM) and fractional seconds can only appear after the
@@ -1392,56 +1349,6 @@ mod tests {
         );
         assert_eq!(strip("2023-12-08 10:47:39-0800"), "2023-12-08 10:47:39");
         assert_eq!(strip("2023-12-08"), "2023-12-08");
-    }
-
-    #[test]
-    fn detect_deployment_path_index_top_down() {
-        // collection diverges first, deployments outnumber collections
-        assert_eq!(
-            detect_deployment_path_index([
-                "project/col_a/dep1_col_a/IMG_0001.jpg",
-                "project/col_a/dep2_col_a/IMG_0001.jpg",
-                "project/col_b/dep3_col_b/IMG_0002.jpg",
-            ]),
-            Some(2)
-        );
-        // camera subfolders below the deployment share names -> not more distinct
-        assert_eq!(
-            detect_deployment_path_index([
-                "project/col_a/dep1/100MEDIA/IMG_0001.jpg",
-                "project/col_a/dep2/100MEDIA/IMG_0001.jpg",
-            ]),
-            Some(2)
-        );
-        // divergence at the last directory level
-        assert_eq!(
-            detect_deployment_path_index(["data/dep1/IMG_0001.jpg", "data/dep2/IMG_0001.jpg"]),
-            Some(1)
-        );
-        // backslash paths are normalized
-        assert_eq!(
-            detect_deployment_path_index([
-                r"project\col_a\dep1\IMG_0001.jpg",
-                r"project\col_a\dep2\IMG_0001.jpg",
-            ]),
-            Some(2)
-        );
-        // single deployment: every level is common, nothing to infer
-        assert_eq!(
-            detect_deployment_path_index(["project/col_a/dep1/a.jpg", "project/col_a/dep1/b.jpg"]),
-            None
-        );
-        // mixed depths: a single global index is ill-defined
-        assert_eq!(
-            detect_deployment_path_index([
-                "project/col_a/dep1/a.jpg",
-                "project/col_a/dep2/100MEDIA/b.jpg",
-            ]),
-            None
-        );
-        // no directory level between root and file name
-        assert_eq!(detect_deployment_path_index(["dep1/a.jpg"]), None);
-        assert_eq!(detect_deployment_path_index(Vec::<String>::new()), None);
     }
 
     #[test]
