@@ -10,8 +10,7 @@ use crate::schema::{
 use crate::transfer::{Mode, OnConflict, Transfer, create_new_sibling, run_transfers};
 use crate::utils::{
     ExtractFilterType, ExtractUnit, ResourceType, SubdirType, TagType, WarningCollector,
-    XmpUpdateType, absolute_path, csv_projection_columns, deployment_from_path_expr,
-    detect_deployment_path_index, filter_expr_to_polars, get_path_levels,
+    XmpUpdateType, absolute_path, csv_projection_columns, filter_expr_to_polars,
     has_same_field_and_conditions, ignore_timezone, iso_datetime_to_csv_format, log_line,
     parse_advanced_filter, path_enumerate, pb_status, reject_duplicate_csv_columns,
 };
@@ -25,7 +24,7 @@ use rustyline::{
     Highlighter, Hinter, KeyCode, KeyEvent, Modifiers, RepeatCount, Result,
     validate::{ValidationContext, ValidationResult, Validator},
 };
-use serval_core::capture;
+use serval_core::{capture, deployment};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -162,64 +161,122 @@ use coordinates::{Coordinates, coordinates};
 
 /// The path level of the deployment: `level` when given (`--deployment-level`), otherwise asked on a terminal
 /// with the detected level as default, otherwise the detected level.
-fn prompt_deployment_path_index(
+fn choose_deployment_level(
     rl: &mut Editor<NumericSelectValidator, rustyline::history::DefaultHistory>,
-    path_sample: String,
-    detected_index: Option<i32>,
+    candidates: deployment::Candidates,
     level: Option<i32>,
-) -> anyhow::Result<i32> {
-    let path_levels = get_path_levels(path_sample.clone());
-    if path_levels.is_empty() {
+) -> anyhow::Result<deployment::Level> {
+    if candidates.levels.is_empty() {
         return Err(anyhow::anyhow!(
             "Cannot infer deployment from path: expected at least one directory level before the file name."
         ));
     }
-    let max = path_levels.len().try_into()?;
-    // Auto-detected level, if the guess is within the listed range.
-    let default = detected_index.filter(|i| (1..=max).contains(i));
-    if let Some(level) = level {
+    let max = i32::try_from(candidates.levels.len())?;
+    let default = candidates.suggested.map(|n| n as i32);
+    let selected = if let Some(level) = level {
         if !(1..=max).contains(&level) {
             return Err(anyhow::anyhow!(
-                "--deployment-level {level} is out of range: {path_sample} has levels 1 to {max}"
+                "--deployment-level {level} is out of range: available levels are 1 to {max}"
             ));
         }
-        return Ok(level);
-    }
-    if !crate::ui::can_ask() {
-        return default.ok_or_else(|| {
+        level
+    } else if !crate::ui::can_ask() {
+        default.ok_or_else(|| {
             anyhow::anyhow!(
                 "Cannot detect which path level is the deployment; pass --deployment-level N (1 to {max})"
             )
-        });
-    }
-    println!("\nHere is a sample of the file path ({path_sample})");
-    for (i, entry) in path_levels.iter().enumerate() {
-        let n = i as i32 + 1;
-        if Some(n) == default {
-            println!("{n}): {entry}  <- auto-detected");
-        } else {
-            println!("{n}): {entry}");
+        })?
+    } else {
+        println!("\nAvailable deployment levels with example directory names");
+        for candidate in &candidates.levels {
+            let entry = &candidate.example;
+            let n = candidate.index;
+            let hint = if Some(n) == candidates.suggested {
+                "  <- auto-detected"
+            } else {
+                ""
+            };
+            println!(
+                "{n}) {entry}  [directories={}, names={}, repeated names={}]{hint}",
+                candidate.directory_count(),
+                candidate.name_count,
+                candidate.collisions.len()
+            );
         }
-    }
-    let h = NumericSelectValidator {
-        min: 1,
-        max,
-        allow_empty: default.is_some(),
-    };
-    rl.set_helper(Some(h));
+        let h = NumericSelectValidator {
+            min: 1,
+            max,
+            allow_empty: default.is_some(),
+        };
+        rl.set_helper(Some(h));
 
-    let prompt = match default {
-        Some(n) => format!("Select the number corresponding to the deployment [default {n}]: "),
-        None => "Select the number corresponding to the deployment: ".to_string(),
+        let prompt = match default {
+            Some(n) => format!("Select the number corresponding to the deployment [default {n}]: "),
+            None => "Select the number corresponding to the deployment: ".to_string(),
+        };
+        let readline = rl.readline(&prompt)?;
+        let trimmed = readline.trim();
+        if trimmed.is_empty() {
+            default.context("No deployment level selected")?
+        } else {
+            trimmed.parse::<i32>()?
+        }
     };
-    let readline = rl.readline(&prompt)?;
-    let trimmed = readline.trim();
-    if trimmed.is_empty()
-        && let Some(n) = default
-    {
-        return Ok(n);
+    let level = candidates
+        .levels
+        .into_iter()
+        .nth(selected as usize - 1)
+        .context("Invalid deployment level")?;
+    if !level.collisions.is_empty() {
+        warn_deployment_collisions(&level);
     }
-    Ok(trimmed.parse::<i32>()?)
+    Ok(level)
+}
+
+fn warn_deployment_collisions(level: &deployment::Level) {
+    let mut examples = Vec::new();
+    let mut descriptions = Vec::new();
+    for (name, paths) in level.collisions.iter().take(3) {
+        let sample = &paths[..paths.len().min(3)];
+        descriptions.push(sample.join(", "));
+        examples.push(serde_json::json!({
+            "name": name,
+            "directory_count": paths.len(),
+            "examples": sample,
+        }));
+    }
+    crate::ui::warning_with_details(
+        &format!(
+            "Repeated names at deployment level {} ({}). Keeping {} directories separate. Check the selected level with --deployment-level.",
+            level.index,
+            descriptions.join(" / "),
+            level.directory_count()
+        ),
+        serde_json::json!({
+            "code": deployment::COLLISION_CODE,
+            "level": level.index,
+            "directory_count": level.directory_count(),
+            "collision_count": level.collisions.len(),
+            "collisions": examples,
+        }),
+    );
+}
+
+fn deployment_labels(df: &DataFrame, level: &deployment::Level) -> anyhow::Result<Column> {
+    let labels: StringChunked = df
+        .column(PATH_COLUMN)?
+        .str()?
+        .iter()
+        .map(|path| level.resolve(path?).map(|resolved| resolved.label))
+        .collect();
+    let missing = labels.null_count();
+    if missing > 0 {
+        crate::ui::warning(&format!(
+            "{missing} row(s) have no directory at deployment level {}. Their deployment will be blank.",
+            level.index
+        ));
+    }
+    Ok(labels.with_name("deployment".into()).into_column())
 }
 
 pub fn write_taglist(
@@ -802,16 +859,15 @@ pub fn get_classifications(
     fs::create_dir_all(&output_dir)?;
     // Debug mode doubles as the info-table workflow (cf. xmp init --info):
     // ask which path level is the deployment so raw.csv gains a deployment column.
-    let deploy_path_index = if debug_mode && !file_paths.is_empty() {
+    let debug_level = if debug_mode && !file_paths.is_empty() {
         let mut rl = Editor::new()?;
         rl.bind_sequence(
             Event::Any,
             EventHandler::Conditional(Box::new(NumericFilteringHandler)),
         );
-        Some(prompt_deployment_path_index(
+        Some(choose_deployment_level(
             &mut rl,
-            file_paths[0].to_string_lossy().into_owned(),
-            detect_deployment_path_index(file_paths.iter().map(|p| p.to_string_lossy())),
+            deployment::analyze(file_paths.iter().map(|p| p.to_string_lossy())),
             deployment_level,
         )?)
     } else {
@@ -1031,15 +1087,13 @@ pub fn get_classifications(
 
     if debug_mode {
         println!("{df_split:?}");
-        if let Some(deploy_path_index) = deploy_path_index {
-            df_raw = df_raw
-                .lazy()
-                .with_columns([
-                    deployment_from_path_expr(col(PATH_COLUMN), deploy_path_index)
-                        .alias("deployment"),
-                    lit("").alias(XMP_UPDATE_DATETIME_COLUMN),
-                ])
-                .collect()?;
+        if let Some(level) = debug_level {
+            df_raw.with_column(deployment_labels(&df_raw, &level)?)?;
+            df_raw.with_column(Column::new_scalar(
+                XMP_UPDATE_DATETIME_COLUMN.into(),
+                Scalar::from(PlSmallStr::EMPTY),
+                df_raw.height(),
+            ))?;
         }
         println!("{df_raw}");
         let debug_csv_path = output_dir.join(format!("raw{output_suffix}"));
@@ -1808,6 +1862,30 @@ fn capture_events(
     Ok(capture::assign_sorted(rows, gap, method)?)
 }
 
+fn explicit_deployment_ids(df: &DataFrame) -> anyhow::Result<Option<Column>> {
+    if df.get_column_index(DEPLOYMENT_ID_COLUMN).is_none() {
+        return Ok(None);
+    }
+    // IDs are opaque. Check for whitespace-only cells without changing nonblank IDs.
+    let ids = df.column(DEPLOYMENT_ID_COLUMN)?.str()?;
+    let populated = |id: &str| !id.trim().is_empty();
+    let missing = ids.iter().filter(|id| !id.is_some_and(populated)).count();
+    if missing == ids.len() {
+        return Ok(None);
+    }
+    let ids = if missing == 0 {
+        ids.clone()
+    } else {
+        crate::ui::warning(&format!(
+            "Skipping {missing} row(s) without deploymentID in a partially populated deploymentID column."
+        ));
+        ids.iter()
+            .map(|id| id.filter(|value| populated(value)))
+            .collect()
+    };
+    Ok(Some(ids.with_name("deployment".into()).into_column()))
+}
+
 pub fn get_temporal_independence(
     csv_path: PathBuf,
     output_dir: PathBuf,
@@ -1976,26 +2054,18 @@ pub fn get_temporal_independence(
         CaptureTarget::Species => TagType::Species,
         CaptureTarget::Individual => TagType::Individual,
     };
-    // Find deployment
-    let deploy_path_index = if camtrap_dp {
+    let explicit_ids = if camtrap_dp {
         None
     } else {
-        let path_sample = df
-            .column("path")?
-            .str()?
-            .get(0)
-            .ok_or_else(|| anyhow::anyhow!("Missing path value in the first record"))?
-            .to_string();
-        let detected_index =
-            detect_deployment_path_index(df.column("path")?.str()?.iter().flatten());
-        Some(prompt_deployment_path_index(
-            &mut rl,
-            path_sample,
-            detected_index,
-            deployment_level,
-        )?)
+        explicit_deployment_ids(&df)?
     };
-
+    if let Some(level) = deployment_level
+        && (camtrap_dp || explicit_ids.is_some())
+    {
+        crate::ui::warning(&format!(
+            "Ignoring --deployment-level {level} because deploymentID takes precedence over paths."
+        ));
+    }
     let id_column = if camtrap_dp {
         "observationID"
     } else {
@@ -2048,16 +2118,27 @@ pub fn get_temporal_independence(
         }
         df_deployment
     } else {
-        let deploy_path_index = deploy_path_index
-            .ok_or_else(|| anyhow::anyhow!("Missing deployment path index selection"))?;
-        df.lazy()
-            .select([
-                col(PATH_COLUMN),
-                deployment_from_path_expr(col(PATH_COLUMN), deploy_path_index).alias("deployment"),
-                col(DATETIME_COLUMN),
-                col(target.col_name()),
-            ])
-            .collect()?
+        // A legacy "deployment" label may already have lost its parent path.
+        // Only an explicit deploymentID can identify a deployment across batches.
+        let deployment = if let Some(ids) = explicit_ids {
+            ids
+        } else {
+            let paths = df.column(PATH_COLUMN)?.str()?;
+            let level = choose_deployment_level(
+                &mut rl,
+                deployment::analyze(paths.iter().flatten()),
+                deployment_level,
+            )?;
+            deployment_labels(&df, &level)?
+        };
+        let mut df = df;
+        df.with_column(deployment)?;
+        df.select([
+            PATH_COLUMN,
+            "deployment",
+            DATETIME_COLUMN,
+            target.col_name(),
+        ])?
     };
 
     // Excluded observations stay in the events table with a null ID. For

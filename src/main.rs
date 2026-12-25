@@ -463,7 +463,8 @@ enum Commands {
         /// Analyze independence by species or individual ID (asked when not given)
         #[arg(long, value_enum, value_name = "TARGET")]
         by: Option<CaptureTarget>,
-        /// Path level of the deployment (asked when not given; detected without a terminal)
+        /// Path level of the deployment (prompted or auto-detected if omitted).
+        /// Repeated names keep their parent paths. Explicit deploymentID values take precedence.
         #[arg(long, value_name = "N")]
         deployment_level: Option<i32>,
         // TODO custom exclude tags
