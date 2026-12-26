@@ -389,16 +389,22 @@ fn observation_datetime(resource: &Path, xmp: &XmpMeta) -> anyhow::Result<Option
     }
 }
 
-/// Create the sidecar of `media` if it has none. Existing sidecars are only
-/// read, since they may hold corrected times or tags.
-fn init_one(media: &Path) -> anyhow::Result<InitRow> {
-    let existing = ["xmp", "XMP"]
-        .into_iter()
-        .map(|ext| media.with_added_extension(ext))
-        .find(|path| path.exists());
-    let xmp_path = existing
-        .clone()
-        .unwrap_or_else(|| media.with_added_extension("xmp"));
+/// Return no row when an existing sidecar can be skipped. Only a full
+/// report needs the corrected time from the sidecar and GPS from the media.
+fn init_one(media: &Path, info: bool) -> anyhow::Result<Option<InitRow>> {
+    let mut existing = None;
+    for extension in ["xmp", "XMP"] {
+        let path = media.with_added_extension(extension);
+        if path.try_exists()? {
+            if !info {
+                return Ok(None);
+            }
+            existing = Some(path);
+            break;
+        }
+    }
+    let has_sidecar = existing.is_some();
+    let xmp_path = existing.unwrap_or_else(|| media.with_added_extension("xmp"));
     let mut row = InitRow {
         path: xmp_path.to_string_lossy().into_owned(),
         media_type: infer_media_type(media)?.to_string(),
@@ -409,7 +415,7 @@ fn init_one(media: &Path) -> anyhow::Result<InitRow> {
         row.file_modified_time = iso_datetime_to_csv_format(time);
     }
 
-    if existing.is_some() {
+    if has_sidecar {
         let xmp = read_xmp(&xmp_path)?;
         if let Some(value) = xmp.property_date(xmp_ns::EXIF, "DateTimeOriginal") {
             row.datetime =
@@ -422,14 +428,14 @@ fn init_one(media: &Path) -> anyhow::Result<InitRow> {
             .map(Coordinates::csv)
             .unwrap_or_default();
         row.xmp_status = "existing";
-        return Ok(row);
+        return Ok(Some(row));
     }
 
     let xmp = sidecar_from_media(media, &mut row, media_modified_time.as_deref())?;
     write_xmp_with_backup(&xmp_path, &xmp, true)?;
     log_line(&format!("Created {}", xmp_path.display()));
     row.xmp_status = "created";
-    Ok(row)
+    Ok(Some(row))
 }
 
 fn media_modified_time(media: &Path) -> Option<String> {
@@ -523,58 +529,72 @@ fn sidecar_from_media(
     Ok(xmp)
 }
 
-/// Create missing sidecars for the media under `working_dir` and write a table
-/// of every media file's datetime and GPS to `output_dir` (for review in
-/// Caracal, and as input for `xmp update --datetime`).
-pub fn init_xmp(working_dir: PathBuf, output_dir: PathBuf) -> anyhow::Result<()> {
+/// Create missing sidecars. Supplying an output directory also inspects
+/// existing sidecars and writes a complete review table.
+pub fn init_xmp(
+    working_dir: PathBuf,
+    output_dir: impl Into<Option<PathBuf>>,
+) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let output_dir = output_dir.into();
+    let info = output_dir.is_some();
     let media_paths = path_enumerate(working_dir.clone(), ResourceType::Media, None);
     let pb = crate::ui::progress_bar(media_paths.len() as u64, "write");
     let warnings = WarningCollector::default();
-    // Files are independent; parallel reads pay off on NAS.
+    let created = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    // Keep the sorted rows only for a full report. A large incremental run
+    // needs just the counters, even when every file is new.
     let rows: Vec<InitRow> = media_paths
         .par_iter()
-        .map(|media| {
-            let row = init_one(media).unwrap_or_else(|err| {
-                warnings.warn(&pb, format!("{}: {err}", media.display()));
-                InitRow {
-                    path: media
-                        .with_added_extension("xmp")
-                        .to_string_lossy()
-                        .into_owned(),
-                    media_type: infer_media_type(media).unwrap_or_default().to_string(),
-                    xmp_status: "failed",
-                    ..Default::default()
-                }
-            });
+        .filter_map(|media| {
+            let result = init_one(media, info);
             pb.inc(1);
-            row
+            match result {
+                Ok(None) => None,
+                Ok(Some(row)) => {
+                    if row.xmp_status == "created" {
+                        created.fetch_add(1, Relaxed);
+                    }
+                    info.then_some(row)
+                }
+                Err(err) => {
+                    failed.fetch_add(1, Relaxed);
+                    warnings.warn(&pb, format!("{}: {err}", media.display()));
+                    crate::ui::file_error(media, &err);
+                    info.then(|| InitRow {
+                        path: sidecar_for(media.clone()).to_string_lossy().into_owned(),
+                        media_type: infer_media_type(media).unwrap_or_default().to_string(),
+                        xmp_status: "failed",
+                        ..Default::default()
+                    })
+                }
+            }
         })
         .collect();
     pb.finish_and_clear();
     warnings.summarize();
 
-    let count = |status: &str| rows.iter().filter(|row| row.xmp_status == status).count();
-    let summary = format!(
-        "{} XMP file(s) created, {} already existed, {} failed",
-        count("created"),
-        count("existing"),
-        count("failed")
-    );
+    let created = created.into_inner();
+    let failed = failed.into_inner();
+    let existing = media_paths.len() - created - failed;
+    let summary =
+        format!("{created} XMP file(s) created, {existing} already existed, {failed} failed");
     log_line(&summary);
     println!("{summary}");
     crate::ui::summary(serde_json::json!({
-        "created": count("created"),
-        "existing": count("existing"),
-        "failed": count("failed"),
+        "created": created,
+        "existing": existing,
+        "failed": failed,
     }));
-    write_init_table(&working_dir, &output_dir, &rows)?;
-    let failed = count("failed");
-    if failed > 0 {
-        return Err(anyhow::anyhow!(
-            "{failed} media file(s) could not be initialized, see the warnings above \
-             (listed as failed in the table)"
-        ));
+    if let Some(output_dir) = output_dir {
+        write_init_table(&working_dir, &output_dir, &rows)?;
     }
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} media file(s) could not be initialized, see the warnings above"
+    );
     Ok(())
 }
 
