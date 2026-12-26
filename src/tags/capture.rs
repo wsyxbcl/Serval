@@ -393,7 +393,12 @@ pub fn get_temporal_independence(
         .column(target.col_name())?
         .str()?
         .iter()
-        .map(|value| capture::classify_target(value).is_eligible(no_exclude))
+        .map(|value| {
+            // Camtrap DP 1.0.2 missingValues apply only to this input format.
+            // Keep the source text in the event table for row-level review.
+            let target = value.filter(|v| !camtrap_dp || !matches!(*v, "NA" | "NaN" | "nan"));
+            capture::classify_target(target).is_eligible(no_exclude)
+        })
         .collect();
     let mut eligible = df_deployment.column(id_column)?.is_not_null()
         & df_deployment.column("deployment")?.is_not_null()

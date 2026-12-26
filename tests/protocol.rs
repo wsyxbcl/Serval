@@ -1179,7 +1179,8 @@ fn mixed_camtrap_levels_keep_event_rows_without_restarting_the_media_timer() {
         "observationID,deploymentID,eventStart,observationLevel,scientificName\n\
         a,D,2026-01-01T09:50:00Z,media,Fox\n\
         b,D,2026-01-01T10:10:00Z,event,Fox\n\
-        c,D,2026-01-01T10:30:00Z,media,Fox\n",
+        c,D,2026-01-01T10:30:00Z,media,Fox\n\
+        d,D,2026-01-01T10:40:00Z,media,NA\n",
     )
     .unwrap();
     for output in ["counts", "events"] {
@@ -1208,7 +1209,10 @@ fn mixed_camtrap_levels_keep_event_rows_without_restarting_the_media_timer() {
             )
             .unwrap()
         };
-        assert_eq!(read("count_all").lines().last(), Some("Fox,2"));
+        assert_eq!(
+            read("count_all").lines().skip(1).collect::<Vec<_>>(),
+            ["Fox,2"]
+        );
         let log = events(&out);
         let warning = log.iter().find(|e| e["serval"] == "warning").unwrap();
         assert_eq!(
@@ -1223,6 +1227,7 @@ fn mixed_camtrap_levels_keep_event_rows_without_restarting_the_media_timer() {
                     "a,D,2026-01-01 09:50:00,Fox,1",
                     "b,D,2026-01-01 10:10:00,Fox,",
                     "c,D,2026-01-01 10:30:00,Fox,2",
+                    "d,D,2026-01-01 10:40:00,NA,",
                 ]
             );
         }
