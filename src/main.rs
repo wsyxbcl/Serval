@@ -80,6 +80,7 @@ impl Commands {
             Commands::Xmp(XmpCommands::Write { .. }) => "xmp write",
             Commands::Xmp(XmpCommands::Get { .. }) => "xmp get",
             Commands::Xmp(XmpCommands::Set { .. }) => "xmp set",
+            Commands::Xmp(XmpCommands::Backup { .. }) => "xmp backup",
             Commands::Xmp(XmpCommands::Remove { .. }) => "xmp remove",
             Commands::Xmp(XmpCommands::Sync { .. }) => "xmp sync",
         }
@@ -300,6 +301,21 @@ fn run(command: Commands) -> anyhow::Result<()> {
                     init_run_log_file(&log_to);
                 }
                 set_labels(backup, create_missing)?;
+            }
+            XmpCommands::Backup {
+                action,
+                source_dir,
+                batch,
+                apply,
+                snapshot,
+            } => {
+                tags::backups::run(
+                    &absolute_path(source_dir)?,
+                    action,
+                    batch.as_deref(),
+                    apply,
+                    snapshot.as_deref(),
+                )?;
             }
             XmpCommands::Remove { source_dir } => {
                 init_run_log("xmp_remove", None);
@@ -646,6 +662,21 @@ enum XmpCommands {
         log_to: Option<PathBuf>,
         #[arg(long)]
         create_missing: bool,
+    },
+    /// Manage timestamped XMP backups recursively. Preview only unless --apply is given.
+    Backup {
+        #[arg(value_enum)]
+        action: tags::backups::Action,
+        source_dir: PathBuf,
+        /// Select an ID from `xmp backup list`. Required for restore. Clean defaults to all batches.
+        #[arg(long, value_name = "ID")]
+        batch: Option<String>,
+        /// Permanently delete selected backups (clean) or replace sidecars (restore)
+        #[arg(long)]
+        apply: bool,
+        /// Stop if the inventory changed after preview
+        #[arg(long)]
+        snapshot: Option<String>,
     },
     /// Remove all XMP files recursively from a directory
     Remove { source_dir: PathBuf },
