@@ -1169,3 +1169,121 @@ fn capture_uses_the_selected_level_even_if_the_first_paths_are_too_shallow() {
     assert!(csv.contains("data/A001/b.jpg,,2026-01-01 10:01:00,Fox,\n"));
     assert!(csv.contains("data/Q1/A001/c.jpg,A001,2026-01-01 10:02:00,Fox,1"));
 }
+
+#[test]
+fn mixed_camtrap_levels_keep_event_rows_without_restarting_the_media_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("obs.csv"),
+        "observationID,deploymentID,eventStart,observationLevel,scientificName\n\
+        a,D,2026-01-01T09:50:00Z,media,Fox\n\
+        b,D,2026-01-01T10:10:00Z,event,Fox\n\
+        c,D,2026-01-01T10:30:00Z,media,Fox\n\
+        d,D,2026-01-01T10:40:00Z,media,NA\n\
+        e,D,,event,Fox\n\
+        f,D,2026-01-01T10:20:00Z,,Fox\n",
+    )
+    .unwrap();
+    for output in ["counts", "events"] {
+        let mut args = vec![
+            "capture",
+            "obs.csv",
+            "--camtrap-dp",
+            "--progress",
+            "json",
+            "-o",
+            output,
+        ];
+        if output == "events" {
+            args.extend(["--event", "--no-exclude"]);
+        }
+        let out = serval(&args, root);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let read = |table: &str| {
+            fs::read_to_string(
+                root.join(output)
+                    .join(format!("{table}_species_30m_LR.csv")),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read("count_all").lines().skip(1).collect::<Vec<_>>(),
+            ["Fox,2"]
+        );
+        let log = events(&out);
+        let warning = log.iter().find(|e| e["serval"] == "warning").unwrap();
+        assert_eq!(
+            warning["details"]["code"],
+            "camtrap_mixed_observation_levels"
+        );
+        assert_eq!(warning["details"]["skipped_event_rows"], 2);
+        assert_eq!(warning["details"]["skipped_rows"], 3);
+        if output == "events" {
+            assert_eq!(
+                read("events").lines().skip(1).collect::<Vec<_>>(),
+                [
+                    "e,D,,Fox,",
+                    "a,D,2026-01-01 09:50:00,Fox,1",
+                    "b,D,2026-01-01 10:10:00,Fox,",
+                    "f,D,2026-01-01 10:20:00,Fox,",
+                    "c,D,2026-01-01 10:30:00,Fox,2",
+                    "d,D,2026-01-01 10:40:00,NA,",
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn event_only_camtrap_keeps_missing_ids_but_does_not_count_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("obs.csv"),
+        "observationID,deploymentID,eventStart,observationLevel,scientificName\n\
+        001,D,2026-01-01T09:00:00Z,event,Fox\n\
+        NA,D,2026-01-01T10:00:00Z,event,Fox\n\
+        b,   ,2026-01-01T11:00:00Z,event,Fox\n\
+        c,nan,2026-01-01T12:00:00Z,event,Fox\n",
+    )
+    .unwrap();
+    let out = serval(
+        &[
+            "capture",
+            "obs.csv",
+            "--camtrap-dp",
+            "--event",
+            "--no-exclude",
+            "--progress",
+            "json",
+            "-o",
+            "out",
+        ],
+        root,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !events(&out)
+            .iter()
+            .any(|e| e["details"]["code"] == "camtrap_mixed_observation_levels")
+    );
+    let table = fs::read_to_string(root.join("out/events_species_30m_LR.csv")).unwrap();
+    assert!(table.contains("001,D,2026-01-01 09:00:00,Fox,1"));
+    for prefix in ["NA,D,", "b,   ,", "c,nan,"] {
+        assert!(
+            table
+                .lines()
+                .any(|row| row.starts_with(prefix) && row.ends_with(',')),
+            "{table}"
+        );
+    }
+}
