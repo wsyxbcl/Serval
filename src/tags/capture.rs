@@ -34,6 +34,15 @@ pub enum CaptureTarget {
     Individual,
 }
 
+impl CaptureTarget {
+    fn camtrap_column(self) -> &'static str {
+        match self {
+            Self::Species => "scientificName",
+            Self::Individual => "individualID",
+        }
+    }
+}
+
 /// Options of `capture`. Each `None` is asked on a terminal, otherwise its default is used
 /// (30 minutes, last record, species, the detected deployment level).
 pub struct CaptureOptions {
@@ -106,7 +115,24 @@ fn explicit_deployment_ids(df: &DataFrame) -> anyhow::Result<Option<Column>> {
 
 const OBSERVATION_LEVEL: &str = "observationLevel";
 
-fn camtrap_read_options(path: &Path, options: CsvReadOptions) -> anyhow::Result<CsvReadOptions> {
+// Do not normalize valid identifiers or rewrite missing markers in the event table.
+fn camtrap_present(value: &str) -> bool {
+    !value.trim().is_empty() && !matches!(value, "NA" | "NaN" | "nan")
+}
+
+fn require_camtrap_column(df: &DataFrame, name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        df.get_column_index(name).is_some(),
+        "Missing {name} column in Camtrap DP input."
+    );
+    Ok(())
+}
+
+fn camtrap_read_options(
+    path: &Path,
+    options: CsvReadOptions,
+    by: Option<CaptureTarget>,
+) -> anyhow::Result<CsvReadOptions> {
     // Inspect only the header so older exports can omit the level or the unused target.
     let header = options
         .clone()
@@ -115,12 +141,35 @@ fn camtrap_read_options(path: &Path, options: CsvReadOptions) -> anyhow::Result<
         .finish()?;
     reject_duplicate_csv_columns(&header)?;
     let mut columns = vec!["observationID", DEPLOYMENT_ID_COLUMN, "eventStart"];
+    for name in &columns {
+        require_camtrap_column(&header, name)?;
+    }
+    if let Some(target) = by {
+        require_camtrap_column(&header, target.camtrap_column())?;
+    }
     for name in [OBSERVATION_LEVEL, "scientificName", "individualID"] {
         if header.get_column_index(name).is_some() {
             columns.push(name);
         }
     }
     Ok(options.with_columns(csv_projection_columns(&columns)))
+}
+
+fn read_capture_table(
+    path: &Path,
+    camtrap_dp: bool,
+    by: Option<CaptureTarget>,
+) -> anyhow::Result<DataFrame> {
+    // Read IDs such as "001" as text and parse timestamps after selecting rows.
+    let mut options = CsvReadOptions::default().with_infer_schema_length(Some(0));
+    if camtrap_dp {
+        options = camtrap_read_options(path, options, by)?;
+    }
+    let df = options
+        .try_into_reader_with_file_path(Some(path.to_owned()))?
+        .finish()?;
+    reject_duplicate_csv_columns(&df)?;
+    Ok(df)
 }
 
 /// Keep event-only and legacy tables unchanged. In a mixed table a source
@@ -169,52 +218,37 @@ pub fn get_temporal_independence(
         deployment_level,
     } = options;
 
-    // Read IDs such as "001" as text and parse timestamps after selecting rows.
-    let mut read_opts = CsvReadOptions::default().with_infer_schema_length(Some(0));
-    if camtrap_dp {
-        read_opts = camtrap_read_options(&csv_path, read_opts)?;
+    let ask = crate::ui::can_ask();
+    let by = by.or_else(|| (!ask).then_some(CaptureTarget::Species));
+    let mut df = read_capture_table(&csv_path, camtrap_dp, by)
+        .with_context(|| format!("Failed to read or parse CSV file {}", csv_path.display()))?;
+    if !camtrap_dp {
+        df = exclude_failed_reads(df)?;
     }
-    let df = match read_opts
-        .try_into_reader_with_file_path(Some(csv_path))
-        .and_then(|reader| reader.finish())
-    {
-        Ok(mut df) => {
-            reject_duplicate_csv_columns(&df)?;
-            if !camtrap_dp {
-                df = exclude_failed_reads(df)?;
-                // Old tags.csv files call the column datetime_original.
-                if df.column(DATETIME_COLUMN).is_err() {
-                    let _ = df.rename(LEGACY_DATETIME_COLUMN, DATETIME_COLUMN.into());
-                }
-                let datetime_col = df.column(DATETIME_COLUMN)?;
-                // Check empty/null values first
-                if datetime_col.null_count() > 0 {
-                    return Err(anyhow::anyhow!(
-                        "Datetime column contains empty values, please fill them before proceeding."
-                    ));
-                }
-                anyhow::ensure!(df.height() > 0, "No observations available for capture");
-                df = df
-                    .lazy()
-                    .with_column(col(DATETIME_COLUMN).str().to_datetime(
-                        None,
-                        None,
-                        StrptimeOptions::default(),
-                        lit("raise"),
-                    ))
-                    .collect()
-                    .map_err(anyhow::Error::from)
-                    .context("Parsing observation datetime (expected yyyy-MM-dd HH:mm:ss)")?;
-            }
-            df
+    anyhow::ensure!(df.height() > 0, "No observations available for capture");
+    if !camtrap_dp {
+        // Old tags.csv files call the column datetime_original.
+        if df.column(DATETIME_COLUMN).is_err() {
+            let _ = df.rename(LEGACY_DATETIME_COLUMN, DATETIME_COLUMN.into());
         }
-        Err(e) => {
-            return Err(anyhow::anyhow!("Failed to read or parse CSV file: {e}"));
-        }
-    };
+        anyhow::ensure!(
+            df.column(DATETIME_COLUMN)?.null_count() == 0,
+            "Datetime column contains empty values, please fill them before proceeding."
+        );
+        df = df
+            .lazy()
+            .with_column(col(DATETIME_COLUMN).str().to_datetime(
+                None,
+                None,
+                StrptimeOptions::default(),
+                lit("raise"),
+            ))
+            .collect()
+            .map_err(anyhow::Error::from)
+            .context("Parsing observation datetime (expected yyyy-MM-dd HH:mm:ss)")?;
+    }
 
     // Parameters: from the flags, else asked on a terminal, else the defaults.
-    let ask = crate::ui::can_ask();
     let mut rl = Editor::new()?;
     rl.bind_sequence(
         Event::Any,
@@ -314,16 +348,9 @@ pub fn get_temporal_independence(
         None
     };
     let mut df_deployment = if camtrap_dp {
-        if df.column(id_column).is_err() {
-            return Err(anyhow::anyhow!(
-                "Missing observationID column in camtrap-dp input."
-            ));
-        }
-        let target_col = match target {
-            TagType::Species => "scientificName",
-            TagType::Individual => "individualID",
-            _ => unreachable!("capture prompt only allows species or individual"),
-        };
+        let target_col = by.camtrap_column();
+        // An interactive target may only have been selected after reading the header.
+        require_camtrap_column(&df, target_col)?;
         let time_expr = col("eventStart")
             .cast(DataType::String)
             .str()
@@ -389,20 +416,17 @@ pub fn get_temporal_independence(
 
     // Excluded observations stay in the events table with a null ID. For
     // counts alone they can be discarded before sorting.
-    let targets: BooleanChunked = df_deployment
-        .column(target.col_name())?
-        .str()?
-        .iter()
-        .map(|value| {
-            // Camtrap DP 1.0.2 missingValues apply only to this input format.
-            // Keep the source text in the event table for row-level review.
-            let target = value.filter(|v| !camtrap_dp || !matches!(*v, "NA" | "NaN" | "nan"));
-            capture::classify_target(target).is_eligible(no_exclude)
+    let ids = df_deployment.column(id_column)?.str()?;
+    let deployments = df_deployment.column("deployment")?.str()?;
+    let targets = df_deployment.column(target.col_name())?.str()?;
+    let mut eligible: BooleanChunked = izip!(ids.iter(), deployments.iter(), targets.iter())
+        .map(|(id, deployment, target)| {
+            let present = |v: &str| !camtrap_dp || camtrap_present(v);
+            id.is_some_and(present)
+                && deployment.is_some_and(present)
+                && capture::classify_target(target.filter(|v| present(v))).is_eligible(no_exclude)
         })
         .collect();
-    let mut eligible = df_deployment.column(id_column)?.is_not_null()
-        & df_deployment.column("deployment")?.is_not_null()
-        & targets;
     if let Some(mask) = media_mask {
         eligible = eligible & mask;
     }
