@@ -155,6 +155,7 @@ fn strip_xmp_datetime_timezone(
     Ok(())
 }
 
+pub mod backups;
 mod capture;
 mod comment_gps;
 mod coordinates;
@@ -426,7 +427,7 @@ fn init_one(media: &Path) -> anyhow::Result<InitRow> {
     }
 
     let xmp = sidecar_from_media(media, &mut row, media_modified_time.as_deref())?;
-    write_xmp_with_backup(&xmp_path, &xmp, true)?;
+    write_xmp_with_backup(&xmp_path, &xmp, &backups::batch_id(), true)?;
     log_line(&format!("Created {}", xmp_path.display()));
     row.xmp_status = "created";
     Ok(row)
@@ -631,22 +632,25 @@ type Metadata = (
 );
 
 pub(crate) fn read_xmp(file_path: &Path) -> anyhow::Result<XmpMeta> {
-    let bytes = fs::read(file_path)?;
+    parse_xmp(&fs::read(file_path)?)
+}
+
+fn parse_xmp(bytes: &[u8]) -> anyhow::Result<XmpMeta> {
     let content = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
-        anyhow::ensure!(bytes.len() % 2 == 0, "Truncated UTF-16 sidecar");
+        anyhow::ensure!(bytes.len().is_multiple_of(2), "Truncated UTF-16 sidecar");
         let decode = if bytes[0] == 0xff {
             u16::from_le_bytes
         } else {
             u16::from_be_bytes
         };
-        String::from_utf16(
+        std::borrow::Cow::Owned(String::from_utf16(
             &bytes[2..]
                 .chunks_exact(2)
                 .map(|b| decode([b[0], b[1]]))
                 .collect::<Vec<_>>(),
-        )?
+        )?)
     } else {
-        String::from_utf8(bytes)?
+        std::borrow::Cow::Borrowed(std::str::from_utf8(bytes)?)
     };
     // An XMP packet can wrap an XML document with its own declaration.
     // The declaration must be first when handing the document to XML parsers.
@@ -1979,11 +1983,15 @@ fn rewrite_tag_array(
 
 /// Serialize `xmp` to `file_path` atomically; with `backup`, an existing file
 /// is kept as a timestamped .backup first.
-fn write_xmp_with_backup(file_path: &Path, xmp: &XmpMeta, backup: bool) -> anyhow::Result<()> {
+fn write_xmp_with_backup(
+    file_path: &Path,
+    xmp: &XmpMeta,
+    batch: &str,
+    backup: bool,
+) -> anyhow::Result<()> {
     let modified_xmp =
         xmp.to_string_with_options(ToStringOptions::default().set_newline("\n".to_string()))?;
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    write_with_backup(file_path, &modified_xmp, &timestamp, backup)
+    write_with_backup(file_path, &modified_xmp, batch, backup)
 }
 
 /// Replace `file_path` with `content` via a temp file and rename. With `backup`,
@@ -1992,16 +2000,21 @@ fn write_xmp_with_backup(file_path: &Path, xmp: &XmpMeta, backup: bool) -> anyho
 /// theirs.
 fn write_with_backup(
     file_path: &Path,
-    content: &str,
+    content: impl AsRef<[u8]>,
     timestamp: &str,
     backup: bool,
 ) -> anyhow::Result<()> {
-    if backup && file_path.exists() {
-        let (mut backup, _) = create_new_sibling(file_path, timestamp, "backup")?;
-        io::copy(&mut fs::File::open(file_path)?, &mut backup)?;
+    if backup && file_path.try_exists()? {
+        let mut source = fs::File::open(file_path)?;
+        let (mut backup, path) = create_new_sibling(file_path, timestamp, "backup")?;
+        if let Err(err) = io::copy(&mut source, &mut backup) {
+            drop(backup);
+            let _ = fs::remove_file(path);
+            return Err(err.into());
+        }
     }
     let (mut temp, temp_path) = create_new_sibling(file_path, timestamp, "tmp")?;
-    let result = temp.write_all(content.as_bytes()).and_then(|()| {
+    let result = temp.write_all(content.as_ref()).and_then(|()| {
         drop(temp);
         fs::rename(&temp_path, file_path)
     });
@@ -2180,11 +2193,12 @@ fn apply_xmp_updates<T: Sync>(
     // rerunning the same CSV skips the files already updated.
     let pb = crate::ui::progress_bar(to_write.len() as u64, "write");
     pb.set_message("Updating XMP files...");
+    let batch = backups::batch_id();
     for (done, (path, ops)) in to_write.iter().enumerate() {
         pb_status(&pb, format!("Updating {}", path.display()));
         let result = load(path).and_then(|mut xmp| {
             apply(&mut xmp, ops)?;
-            write_xmp_with_backup(path, &xmp, true)
+            write_xmp_with_backup(path, &xmp, &batch, true)
         });
         if let Err(err) = result {
             pb.abandon();
@@ -2807,7 +2821,9 @@ fn modified_millis(path: &Path) -> Option<u64> {
 
 /// Keep only the first backup of each file: files that already have one in their folder.
 #[derive(Default)]
-struct FirstBackups(std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<BTreeSet<String>>>>);
+struct FirstBackups(
+    std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<BTreeSet<std::ffi::OsString>>>>,
+);
 
 impl FirstBackups {
     fn has_backup(&self, file: &Path) -> bool {
@@ -2828,16 +2844,20 @@ impl FirstBackups {
                     .flatten()
                     .flatten()
                     .filter_map(|entry| {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        let stem = name.strip_suffix(".backup")?;
-                        Some(stem.rsplit_once('.')?.0.to_string())
+                        if !entry.file_type().ok()?.is_file() {
+                            return None;
+                        }
+                        Some(
+                            backups::original_name(&entry.path())?
+                                .as_os_str()
+                                .to_owned(),
+                        )
                     })
                     .collect();
                 std::sync::Arc::new(names)
             })
             .clone();
-        file.file_name()
-            .is_some_and(|name| names.contains(name.to_string_lossy().as_ref()))
+        file.file_name().is_some_and(|name| names.contains(name))
     }
 }
 
@@ -2878,6 +2898,7 @@ pub fn set_labels(backup: BackupMode, create_missing: bool) -> anyhow::Result<()
     XmpMeta::register_namespace(LIGHTROOM_NS, "lr")?;
     XmpMeta::register_namespace(DIGIKAM_NS, "digiKam")?;
     let first_backups = FirstBackups::default();
+    let batch = backups::batch_id();
     let pb = crate::ui::progress_bar(order.len() as u64, "write");
     let states: Vec<FileState> = order
         .par_iter()
@@ -2896,6 +2917,7 @@ pub fn set_labels(backup: BackupMode, create_missing: bool) -> anyhow::Result<()
                 backup,
                 create_missing,
                 &first_backups,
+                &batch,
             ) {
                 Ok((outcome, message, labels)) => {
                     match (&outcome, &message) {
@@ -2996,6 +3018,7 @@ fn set_one(
     backup: BackupMode,
     create_missing: bool,
     first_backups: &FirstBackups,
+    batch: &str,
 ) -> anyhow::Result<(Outcome, Option<String>, Labels)> {
     let missing = !sidecar.exists();
     let mut xmp = if !missing {
@@ -3071,7 +3094,7 @@ fn set_one(
         set_xmp_datetime_fields(&mut xmp, &datetime.replace(' ', "T"))?;
     }
     let keep_backup = backup == BackupMode::Each || !first_backups.has_backup(sidecar);
-    write_xmp_with_backup(sidecar, &xmp, keep_backup)?;
+    write_xmp_with_backup(sidecar, &xmp, batch, keep_backup)?;
     Ok((Outcome::Written, None, read_labels(sidecar, &xmp)?))
 }
 

@@ -1287,3 +1287,113 @@ fn event_only_camtrap_keeps_missing_ids_but_does_not_count_them() {
         );
     }
 }
+
+#[test]
+fn backup_restore_is_lossless_reversible_and_scoped_to_one_batch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let run = |args: &[&str]| {
+        serval(
+            &[&["xmp", "backup"][..], args, &["--progress", "json"]].concat(),
+            dir,
+        )
+    };
+    let inventory = || {
+        events(&run(&["list", "."]))
+            .into_iter()
+            .find(|event| event["serval"] == "backup_inventory")
+            .unwrap()
+    };
+    let old = "20261201_123456_1";
+    let bytes: Vec<_> = std::iter::once(0xfeffu16)
+        .chain(include_str!("../assets/dummy.xmp").encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let originals = ["a.jpg.xmp", "b.MP4.XMP"];
+    for name in originals {
+        empty_xmp(&dir.join(name));
+        fs::write(dir.join(format!("{name}.{old}.backup")), &bytes).unwrap();
+    }
+    let current = fs::read(dir.join(originals[0])).unwrap();
+    let restore = |id| run(&["restore", ".", "--batch", id, "--apply"]);
+    let preview = inventory();
+    assert!(run(&["restore", ".", "--batch", old]).status.success());
+    assert!(!run(&["restore", ".", "--apply"]).status.success());
+    assert!(restore(old).status.success());
+    assert!(restore(old).status.success());
+    let after = inventory();
+    let batches = after["batches"].as_array().unwrap();
+    assert_eq!(batches.len(), 2);
+    let undo = batches.iter().find(|b| b["id"] != old).unwrap();
+    assert_eq!(undo["count"], 2);
+    assert!(
+        !run(&[
+            "clean",
+            ".",
+            "--apply",
+            "--snapshot",
+            preview["snapshot"].as_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        run(&["clean", ".", "--batch", old, "--apply"])
+            .status
+            .success()
+    );
+    for name in originals {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+        assert!(!dir.join(format!("{name}.{old}.backup")).exists());
+    }
+    assert!(restore(undo["id"].as_str().unwrap()).status.success());
+    assert_eq!(fs::read(dir.join(originals[0])).unwrap(), current);
+}
+
+#[test]
+fn backup_cleanup_ignores_lookalikes_and_restore_rejects_invalid_xml() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let sidecar = dir.join("fox.jpg.xmp");
+    empty_xmp(&sidecar);
+    let original = fs::read(&sidecar).unwrap();
+    let damaged = dir.join("fox.jpg.xmp.20261220_142030.backup");
+    fs::write(&damaged, "broken").unwrap();
+    let unrelated = [
+        "fox.jpg.xmp.20261320_142030.backup",
+        "fox.jpg.xmp.mine.backup",
+        "report.20261220_142030.backup",
+        "fox.jpg.xmp.20261220_142030.temp.backup",
+    ];
+    for name in unrelated {
+        fs::write(dir.join(name), "keep").unwrap();
+    }
+    let out = serval(
+        &[
+            "xmp",
+            "backup",
+            "restore",
+            ".",
+            "--batch",
+            "20261220_142030",
+            "--apply",
+        ],
+        dir,
+    );
+    assert!(!out.status.success());
+    assert_eq!(fs::read(&sidecar).unwrap(), original);
+    assert!(
+        serval(&["xmp", "backup", "clean", "."], dir)
+            .status
+            .success()
+    );
+    assert!(damaged.is_file());
+    assert!(
+        serval(&["xmp", "backup", "clean", ".", "--apply"], dir)
+            .status
+            .success()
+    );
+    assert!(!damaged.exists());
+    assert!(unrelated.iter().all(|name| dir.join(name).is_file()));
+    assert_eq!(fs::read(sidecar).unwrap(), original);
+}
