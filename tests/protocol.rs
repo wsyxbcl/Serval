@@ -1169,3 +1169,62 @@ fn capture_uses_the_selected_level_even_if_the_first_paths_are_too_shallow() {
     assert!(csv.contains("data/A001/b.jpg,,2026-01-01 10:01:00,Fox,\n"));
     assert!(csv.contains("data/Q1/A001/c.jpg,A001,2026-01-01 10:02:00,Fox,1"));
 }
+
+#[test]
+fn mixed_camtrap_levels_keep_event_rows_without_restarting_the_media_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("obs.csv"),
+        "observationID,deploymentID,eventStart,observationLevel,scientificName\n\
+        a,D,2026-01-01T09:50:00Z,media,Fox\n\
+        b,D,2026-01-01T10:10:00Z,event,Fox\n\
+        c,D,2026-01-01T10:30:00Z,media,Fox\n",
+    )
+    .unwrap();
+    for output in ["counts", "events"] {
+        let mut args = vec![
+            "capture",
+            "obs.csv",
+            "--camtrap-dp",
+            "--progress",
+            "json",
+            "-o",
+            output,
+        ];
+        if output == "events" {
+            args.extend(["--event", "--no-exclude"]);
+        }
+        let out = serval(&args, root);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let read = |table: &str| {
+            fs::read_to_string(
+                root.join(output)
+                    .join(format!("{table}_species_30m_LR.csv")),
+            )
+            .unwrap()
+        };
+        assert_eq!(read("count_all").lines().last(), Some("Fox,2"));
+        let log = events(&out);
+        let warning = log.iter().find(|e| e["serval"] == "warning").unwrap();
+        assert_eq!(
+            warning["details"]["code"],
+            "camtrap_mixed_observation_levels"
+        );
+        assert_eq!(warning["details"]["skipped_event_rows"], 1);
+        if output == "events" {
+            assert_eq!(
+                read("events").lines().skip(1).collect::<Vec<_>>(),
+                [
+                    "a,D,2026-01-01 09:50:00,Fox,1",
+                    "b,D,2026-01-01 10:10:00,Fox,",
+                    "c,D,2026-01-01 10:30:00,Fox,2",
+                ]
+            );
+        }
+    }
+}

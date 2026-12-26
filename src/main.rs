@@ -451,7 +451,8 @@ enum Commands {
         /// Missing, empty and whitespace-only targets are always excluded.
         #[arg(long)]
         no_exclude: bool,
-        /// Use observation table from camtrap-dp data package
+        /// Read a Camtrap DP observations CSV. If media and event rows coexist,
+        /// only media rows count. Skipped rows have no event ID in --event output.
         #[arg(long)]
         camtrap_dp: bool,
         /// Minimum time gap in minutes for two records to count as independent (asked when not given; default 30)
