@@ -519,7 +519,7 @@ pub fn filter_expr_to_polars(expr: &FilterExpr, per_image: bool) -> anyhow::Resu
 }
 
 // Serval ignores
-fn is_ignored(entry: &DirEntry) -> bool {
+pub(crate) fn is_ignored(entry: &DirEntry) -> bool {
     entry
         .file_name()
         .to_str()
