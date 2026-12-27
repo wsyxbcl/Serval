@@ -1036,6 +1036,55 @@ fn gps_is_opt_in_and_keeps_media_and_sidecar_sources_separate() {
 }
 
 #[test]
+fn init_skips_existing_sidecars_unless_a_full_table_is_requested() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let media = dir.join("media");
+    fs::create_dir(&media).unwrap();
+    let jpeg = include_bytes!("fixtures/exif-midnight.jpg");
+    fs::write(media.join("old.jpg"), jpeg).unwrap();
+    fs::write(media.join("new.jpg"), jpeg).unwrap();
+    let old = media.join("old.jpg.XMP");
+    fs::write(&old, "truncated").unwrap();
+
+    let quick = serval(&["xmp", "init", "media", "--progress", "json"], dir);
+    assert!(quick.status.success());
+    let log = events(&quick);
+    let counts = log.iter().find(|e| e["serval"] == "summary").unwrap();
+    assert_eq!(counts["created"], 1);
+    assert_eq!(counts["existing"], 1);
+    assert_eq!(counts["failed"], 0);
+    assert!(!log.iter().any(|e| e["serval"] == "output"));
+    assert!(!dir.join("serval_output/serval_init").exists());
+    assert!(media.join("new.jpg.xmp").is_file());
+    assert_eq!(fs::read_to_string(&old).unwrap(), "truncated");
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 4);
+
+    let full = serval(
+        &["xmp", "init", "media", "--info", "--progress", "json"],
+        dir,
+    );
+    assert_eq!(full.status.code(), Some(1));
+    let log = events(&full);
+    assert!(log.iter().any(|e| e["serval"] == "file_error"));
+    let output = log.iter().find(|e| e["serval"] == "output").unwrap();
+    let table = fs::read_to_string(dir.join(output["path"].as_str().unwrap())).unwrap();
+    assert_eq!(table.lines().count(), 3);
+    // A case-insensitive filesystem may resolve the lowercase spelling first.
+    let failed = table
+        .lines()
+        .find(|line| line.contains(",failed,"))
+        .unwrap();
+    let name = if media.join("old.jpg.xmp").exists() {
+        "old.jpg.xmp"
+    } else {
+        "old.jpg.XMP"
+    };
+    assert!(failed.contains(name));
+    assert!(table.contains(",existing,"));
+}
+
+#[test]
 fn init_omits_placeholder_coordinates_from_new_sidecars() {
     let tmp = tempfile::tempdir().unwrap();
     // Embed a standard XMP packet in a JPEG APP1 segment.

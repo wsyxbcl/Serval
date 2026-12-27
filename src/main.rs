@@ -260,9 +260,8 @@ fn run(command: Commands) -> anyhow::Result<()> {
                 info,
             } => {
                 init_run_log("xmp_init", None);
-                if info {
-                    println!("Note: --info is no longer needed, the table is always written.");
-                }
+                let output =
+                    output.or_else(|| info.then(|| PathBuf::from("./serval_output/serval_init")));
                 init_xmp(absolute_path(source_dir)?, output)?;
             }
             XmpCommands::Update {
@@ -588,22 +587,17 @@ enum XmpCommands {
         #[arg(long, value_enum, value_name = "ACTION")]
         on_existing: Option<OnConflict>,
     },
-    /// Initialize missing sidecars with GPS from the original media, including supported camera comments.
-    /// Write a datetime and GPS table for Caracal and `xmp update --datetime`.
-    /// Existing sidecars are left intact; table coordinates always describe the media.
+    /// Create missing XMP sidecars and skip existing ones without reading them.
+    /// New sidecars include GPS from the original media, including supported camera comments.
     Init {
         source_dir: PathBuf,
-        /// Output directory for the table
-        #[arg(
-            short,
-            long,
-            value_name = "OUTPUT_DIR",
-            default_value = "./serval_output/serval_init"
-        )]
-        output: PathBuf,
-        /// No longer needed: the table is always written
-        #[arg(short, long, hide = true)]
+        /// Write a full datetime and GPS table for Caracal and `xmp update --datetime`.
+        /// Reads existing sidecars without changing them. GPS always comes from the media.
+        #[arg(short, long)]
         info: bool,
+        /// Write the table here (implies --info, default with --info: ./serval_output/serval_init)
+        #[arg(short, long, value_name = "OUTPUT_DIR")]
+        output: Option<PathBuf>,
     },
     /// Update XMP files from CSV.
     /// Tag mode uses: `xmp_update`, plus `species`, `individual`, or `rating` according to `--tag-type`.
