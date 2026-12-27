@@ -566,7 +566,7 @@ fn set_groups_symlink_aliases_without_replacing_the_link() {
 }
 
 #[test]
-fn extract_keeps_an_uppercase_sidecar_with_its_media() {
+fn extract_keeps_the_sidecar_in_the_exact_requested_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let media = tmp.path().join("a.jpg");
     fs::write(&media, "jpeg").unwrap();
@@ -587,7 +587,7 @@ fn extract_keeps_an_uppercase_sidecar_with_its_media() {
             "--keep-dirs",
             "0",
             "-o",
-            "out",
+            "serval_extract",
         ],
         tmp.path(),
     );
@@ -597,7 +597,7 @@ fn extract_keeps_an_uppercase_sidecar_with_its_media() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        fs::read_to_string(tmp.path().join("out/a.jpg.XMP")).unwrap(),
+        fs::read_to_string(tmp.path().join("serval_extract/a.jpg.XMP")).unwrap(),
         "<x:xmpmeta/>"
     );
 }

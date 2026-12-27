@@ -227,7 +227,9 @@ fn run(command: Commands) -> anyhow::Result<()> {
             keep_dirs,
             on_existing,
         } => {
-            init_run_log("extract", Some(&output));
+            let root = PathBuf::from("./serval_output/serval_extract");
+            init_run_log("extract", Some(output.as_deref().unwrap_or(&root)));
+            let output = output.unwrap_or_else(|| root.join(tags::default_extract_folder(&value)));
             let mut values = value.into_iter();
             let filter_value = values.next().expect("clap requires -v");
             let options = ExtractOptions {
@@ -557,14 +559,10 @@ enum Commands {
         /// What to do with targets that already hold a different file (asked when not given)
         #[arg(long, value_enum, value_name = "ACTION")]
         on_existing: Option<OnConflict>,
-        /// Set the output directory
-        #[arg(
-            short,
-            long,
-            value_name = "OUTPUT_DIR",
-            default_value = "./serval_output/serval_extract"
-        )]
-        output: PathBuf,
+        /// Destination for extracted files. If omitted, create a timestamped
+        /// folder under ./serval_output/serval_extract.
+        #[arg(short, long, value_name = "OUTPUT_DIR")]
+        output: Option<PathBuf>,
     },
     /// XMP file operations
     #[command(subcommand)]
