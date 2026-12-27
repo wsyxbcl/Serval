@@ -1338,6 +1338,14 @@ pub struct ExtractOptions {
     pub on_existing: Option<OnConflict>,
 }
 
+/// Only an omitted CLI destination gets a per-run folder. An explicit path
+/// may itself be named serval_extract and must be used verbatim.
+pub fn default_extract_folder(values: &[String]) -> String {
+    let timestamp = Local::now().format("%Y%m%d%H%M%S");
+    let names = values.iter().map(|value| file_name_part(value)).collect();
+    format!("{timestamp}_{}", join_capped(&names))
+}
+
 pub fn extract_resources(
     csv_path: PathBuf,
     output_dir: PathBuf,
@@ -1378,23 +1386,6 @@ pub fn extract_with_unit(
         unit != ExtractUnit::Event || !use_subdir,
         "--use-subdir cannot be used with --unit event"
     );
-    // Use subdir for default output_dir in case of overwrite
-    let output_dir = if output_dir.ends_with("serval_extract") {
-        let current_time = Local::now().format("%Y%m%d%H%M%S").to_string();
-        let sanitized_filter_value = if additional_values.is_empty() {
-            file_name_part(&filter_value)
-        } else {
-            let values = std::iter::once(&filter_value)
-                .chain(&additional_values)
-                .map(|v| file_name_part(v))
-                .collect();
-            join_capped(&values)
-        };
-        output_dir.join(format!("{current_time}_{sanitized_filter_value}"))
-    } else {
-        output_dir
-    };
-
     let df = CsvReadOptions::default()
         .with_infer_schema_length(Some(0)) // parse all columns as string
         .with_ignore_errors(true)
