@@ -4216,9 +4216,9 @@ checksum = "ea2f10b9bb0928dfb1b42b65e1f9e36f7f54dbdf08457afefb38afcdec4fa2bb"
 
 [[package]]
 name = "xmp_toolkit"
-version = "1.12.1"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04517ad6f440d16e52ade0ad6d781029313bdacaac4590de9a9114f8d737af61"
+checksum = "e577daec5de69325579b12a71e428dcb5d01c55ba0761caf41f49fa2194fd8a9"
 dependencies = [
  "cc",
  "fs_extra",
